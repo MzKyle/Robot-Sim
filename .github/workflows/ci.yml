@@ -13,6 +13,7 @@ concurrency:
 
 env:
   ROS_DISTRO: humble
+  ROS_APT_SOURCE_VERSION: 1.2.0
   GZ_VERSION: harmonic
   DEBIAN_FRONTEND: noninteractive
   ROBOT_SIM_PACKAGES: >-
@@ -39,19 +40,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Add Gazebo apt repository
+      - name: Add ROS and Gazebo apt repositories
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl gnupg lsb-release
+          sudo apt-get install -y ca-certificates curl gnupg locales lsb-release
+          sudo locale-gen en_US en_US.UTF-8
           sudo curl -fsSL https://packages.osrfoundation.org/gazebo.gpg \
             -o /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable $(lsb_release -cs) main" \
             | sudo tee /etc/apt/sources.list.d/gazebo-stable.list > /dev/null
-
-      - name: Setup ROS
-        uses: ros-tooling/setup-ros@v0.7
-        with:
-          required-ros-distributions: ${{ env.ROS_DISTRO }}
+          ubuntu_codename=$(. /etc/os-release && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME}}")
+          package_name="ros2-apt-source"
+          curl --fail --location --retry 3 --retry-delay 2 \
+            -o "/tmp/${package_name}.deb" \
+            "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/${package_name}_${ROS_APT_SOURCE_VERSION}.${ubuntu_codename}_all.deb"
+          sudo dpkg -i "/tmp/${package_name}.deb"
 
       - name: Install dependencies
         run: |
@@ -73,6 +76,7 @@ jobs:
             ros-${ROS_DISTRO}-robot-state-publisher \
             ros-${ROS_DISTRO}-ros-gzharmonic \
             ros-${ROS_DISTRO}-ros2-control \
+            ros-${ROS_DISTRO}-ros2cli-common-extensions \
             ros-${ROS_DISTRO}-rviz2 \
             ros-${ROS_DISTRO}-urdfdom \
             ros-${ROS_DISTRO}-xacro \
