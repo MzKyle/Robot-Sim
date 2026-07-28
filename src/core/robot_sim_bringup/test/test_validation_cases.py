@@ -16,7 +16,13 @@ from robot_sim_bringup.migrate_config import migrate_mapping
 from robot_sim_bringup.module_adapter import adapter_dependencies
 from robot_sim_bringup.module_runner import _matches_expectation
 from robot_sim_bringup.registry import resolve_profile_path, resolve_validation_case_path
-from robot_sim_bringup.run_case import CommandRunner, FAILURE, run_case
+from robot_sim_bringup.robot_domain.gazebo_actions import (
+    detachable_joint_topics,
+    detachable_joint_xacro_args,
+    model_pose_from_pose_info,
+)
+import robot_sim_bringup.robot_domain.sim_smoke_helper as smoke_helper
+from robot_sim_bringup.run_case import CommandRunner, FAILURE, run_case, _write_events
 from robot_sim_bringup.scaffold_robot import scaffold_robot
 from robot_sim_bringup.schema_validation import validate_config_schema
 from robot_sim_bringup.sim_config_loader import load_sim_profile
@@ -24,6 +30,12 @@ from robot_sim_bringup.sim_launch_builder import _spawner_arguments, _spawner_no
 from robot_sim_bringup.sim_smoke_helper import (
     _frequency_from_stamps,
     _message_stamp_seconds,
+    _task_after_phase,
+    _task_before_phase,
+    _task_before_phases,
+    _task_event,
+    _task_event_summary,
+    _validation_passed,
 )
 from robot_sim_bringup.validation_cases import load_validation_case
 
@@ -182,3 +194,195 @@ def test_sensor_frequency_prefers_simulation_message_stamps():
     assert _message_stamp_seconds(msg) == pytest.approx(12.25)
     assert _frequency_from_stamps([1.0, 1.1, 1.2]) == pytest.approx(10.0)
     assert _frequency_from_stamps([1.0, 1.0]) is None
+
+
+def test_plan_only_pick_place_skips_side_effect_task_events():
+    case = {
+        "task_type": "pick_place",
+        "moveit": {"execute": False},
+        "task_regions": ["pick_region", "place_region"],
+        "task": {},
+    }
+
+    events = []
+    events.extend(_task_before_phases(None, {}, case, 1.0))
+    events.extend(_task_before_phase(None, {}, case, 0, "pick_region", 1.0))
+    events.extend(_task_after_phase(None, {}, case, 0, "pick_region", 1.0))
+    events.extend(_task_after_phase(None, {}, case, 1, "place_region", 1.0))
+
+    by_name = {event["name"]: event for event in events}
+    assert by_name["plan_only"]["status"] == "PASS"
+    assert by_name["gripper_close"]["status"] == "SKIPPED"
+    assert by_name["attach_object"]["status"] == "SKIPPED"
+    assert by_name["detach_object"]["status"] == "SKIPPED"
+    assert by_name["verify_object_pose"]["status"] == "SKIPPED"
+    assert _task_event_summary(events)["SKIPPED"] == 6
+
+
+def test_plan_only_conveyor_skips_command_topic_validation():
+    case = {
+        "task_type": "conveyor_sorting",
+        "moveit": {"execute": False},
+        "task_regions": ["pick_window", "sort_bin"],
+        "task": {"conveyor": {}},
+    }
+
+    events = _task_before_phases(None, {}, case, 1.0)
+
+    assert events[-1]["name"] == "start_conveyor"
+    assert events[-1]["status"] == "SKIPPED"
+    assert not any(event["status"] == "FAIL" for event in events)
+
+
+def test_execute_fixture_task_marks_unavailable_detachable_joint_failed(monkeypatch):
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper, "topic_exists", lambda topic, timeout: False)
+    case = {
+        "task_type": "fixture_to_pallet",
+        "name": "fixture_case",
+        "moveit": {"execute": True},
+        "task_regions": ["fixture", "pallet"],
+        "task": {"object": {"model": "pallet_and_parts", "attach_link": "tool0"}},
+    }
+
+    events = []
+    events.extend(_task_after_phase(None, {}, case, 0, "fixture", 1.0))
+    events.extend(_task_after_phase(None, {}, case, 1, "pallet", 1.0))
+
+    assert [event["status"] for event in events] == ["FAIL", "FAIL", "FAIL"]
+    metrics = _passing_validation_metrics(events)
+    assert _validation_passed(metrics, _pass_criteria(), 1) is False
+    assert "task event failed: attach_workpiece" in metrics["failures"][0]
+
+
+def test_detachable_joint_xacro_args_are_derived_from_case():
+    case = {
+        "name": "panda_pick_place",
+        "task_type": "pick_place",
+        "moveit": {"target_link": "panda_link8"},
+        "task": {
+            "object": {
+                "model": "pick_red_cube",
+                "attach_link": "panda_link8",
+                "child_link": "link",
+            }
+        },
+    }
+
+    args = detachable_joint_xacro_args(case)
+
+    assert args["enable_detachable_joint"] == "true"
+    assert args["detachable_parent_link"] == "panda_link8"
+    assert args["detachable_child_model"] == "pick_red_cube"
+    assert args["detachable_attach_topic"] == "/robot_sim/panda_pick_place/pick_red_cube/grasp/attach"
+    assert detachable_joint_topics(case)["detach"] == "/robot_sim/panda_pick_place/pick_red_cube/grasp/detach"
+
+
+def test_model_pose_from_pose_info_accepts_missing_default_fields():
+    payload = {
+        "pose": [
+            {"name": "ground_plane", "position": {}, "orientation": {"w": 1}},
+            {"name": "pick_red_cube", "position": {"x": 1.1, "z": 0.82}},
+        ]
+    }
+
+    pose = model_pose_from_pose_info(payload, "pick_red_cube")
+
+    assert pose["position"] == {"x": 1.1, "y": 0.0, "z": 0.82}
+    assert pose["orientation"] == {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+
+
+def test_verify_gazebo_object_pose_uses_place_target_region(monkeypatch):
+    region = SimpleNamespace(
+        min_bounds=(1.0, 0.1, 0.8),
+        max_bounds=(1.3, 0.4, 0.84),
+    )
+    case = {
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "pass_criteria": {"position_tolerance_m": 0.05},
+        "task": {"object": {"model": "pick_red_cube"}},
+        "scene": SimpleNamespace(
+            world={"name": "tabletop_pick_place"},
+            regions={"place_target": region, "place_approach": region},
+        ),
+    }
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper, "wait_for_model_pose", lambda world, model, timeout: {
+        "position": {"x": 1.12, "y": 0.2, "z": 0.82},
+        "orientation": {"w": 1.0},
+    })
+
+    event = smoke_helper._verify_gazebo_object_pose(case, "place_approach", 1.0, "verify_object_pose")
+
+    assert event["status"] == "PASS"
+    assert event["data"]["region"] == "place_target"
+
+
+def test_validation_passed_ignores_skipped_task_events():
+    metrics = _passing_validation_metrics([
+        _task_event("side_effect", True, "plan-only", status="SKIPPED"),
+    ])
+
+    assert _validation_passed(metrics, _pass_criteria(), 1) is True
+    assert metrics["failures"] == []
+
+
+def test_write_events_ndjson_records_steps_task_events_and_run_status(tmp_path):
+    metrics = {
+        "passed": False,
+        "error": "validation failed",
+        "steps": [
+            {
+                "name": "preflight",
+                "status": "PASS",
+                "passed": True,
+                "finished_at": "2026-07-28T01:00:00Z",
+                "log": "preflight.log",
+                "returncode": 0,
+                "duration_sec": 0.1,
+            },
+        ],
+        "task_events": [
+            _task_event("attach_object", False, "missing implementation", status="FAIL"),
+        ],
+        "artifacts": {},
+    }
+    manifest = {
+        "run_dir": str(tmp_path),
+        "finished_at": "2026-07-28T01:00:01Z",
+        "exit_code": 1,
+    }
+
+    _write_events(tmp_path, manifest, metrics)
+
+    lines = [
+        yaml.safe_load(line)
+        for line in (tmp_path / "events.ndjson").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [line["scope"] for line in lines] == ["step", "task", "run"]
+    assert lines[1]["status"] == "FAIL"
+    assert lines[2]["name"] == "run_finished"
+    assert metrics["artifacts"]["events"] == str(tmp_path / "events.ndjson")
+
+
+def _passing_validation_metrics(task_events):
+    return {
+        "failures": [],
+        "phases": [{"success": True}],
+        "task_events": task_events,
+        "moveit_error_code": 1,
+        "tf_ok": True,
+        "moveit_execute": False,
+        "sensor_hz": {},
+        "expected_topics": {},
+    }
+
+
+def _pass_criteria():
+    return {
+        "require_tf_ok": True,
+        "max_goal_position_error_m": 0.1,
+        "min_tcp_clearance_m": 0.02,
+        "max_controller_error_rad": 0.5,
+    }

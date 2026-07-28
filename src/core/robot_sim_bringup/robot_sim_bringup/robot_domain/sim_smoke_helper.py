@@ -3,15 +3,24 @@ import json
 import math
 import random
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
 import yaml
 
 from robot_sim_bringup.robot_domain.sim_config_loader import load_sim_mode, load_sim_profile
+from robot_sim_bringup.robot_domain.gazebo_actions import (
+    detachable_joint_topics,
+    publish_empty,
+    topic_exists,
+    topic_json_once,
+    wait_for_model_pose,
+)
 from robot_sim_bringup.robot_domain.task_runners import get_task_runner
 from robot_sim_bringup.robot_domain.validation_cases import (
     collision_primitives_from_scene,
@@ -1027,6 +1036,7 @@ def _run_validation_case(args):
             "seed": case["seed"],
             "business_actions": get_task_runner(case["task_type"]).business_actions(case),
             "task_events": task_events,
+            "task_event_summary": _task_event_summary(task_events),
             "planning_scene": {
                 "applied_collision_objects": len(applied_ids),
                 "collision_object_ids": applied_ids,
@@ -1353,7 +1363,7 @@ def _validation_passed(metrics, criteria, success_code):
     failed_events = [
         event
         for event in metrics.get("task_events", [])
-        if not event.get("ok", True)
+        if _task_event_status(event) == "FAIL"
     ]
     for event in failed_events:
         failures.append(f"task event failed: {event.get('name', 'unknown')}: {event.get('error', '')}")
@@ -1407,17 +1417,39 @@ def _validation_passed(metrics, criteria, success_code):
 
 
 def _task_before_phases(node, context, case, timeout):
+    events = []
+    if _is_plan_only_case(case):
+        events.append(_task_event(
+            "plan_only",
+            True,
+            "task.moveit.execute=false; motion goals are planned without execution",
+            status="PASS",
+            data={"moveit_execute": False},
+        ))
     if case["task_type"] != "conveyor_sorting":
-        return []
+        return events
     conveyor = case.get("task", {}).get("conveyor", {})
+    if _is_plan_only_case(case):
+        events.append(_task_skipped(
+            "start_conveyor",
+            "task.moveit.execute=false; conveyor command was not published",
+        ))
+        return events
     topic = conveyor.get("command_topic")
     if not topic:
-        return [_task_event("start_conveyor", False, "task.conveyor.command_topic is missing")]
-    return [_publish_float64(node, topic, float(conveyor.get("speed_mps", 0.0)), timeout, "start_conveyor")]
+        events.append(_task_event("start_conveyor", False, "task.conveyor.command_topic is missing"))
+        return events
+    events.append(_publish_float64(node, topic, float(conveyor.get("speed_mps", 0.0)), timeout, "start_conveyor"))
+    return events
 
 
 def _task_before_phase(node, context, case, index, region_name, timeout):
     if case["task_type"] == "pick_place" and index == 0:
+        if _is_plan_only_case(case):
+            return [_task_skipped(
+                "gripper_open",
+                "task.moveit.execute=false; gripper command was not sent",
+            )]
         return [_send_gripper(node, context, case, "open", timeout)]
     return []
 
@@ -1427,21 +1459,41 @@ def _task_after_phase(node, context, case, index, region_name, timeout):
     last_index = len(case.get("task_regions", [])) - 1
     events = []
     if task_type == "pick_place" and index == 0:
-        events.append(_send_gripper(node, context, case, "close", timeout))
-        events.append(_task_event("attach_object", True, "logical MoveIt attach point reached"))
+        if _is_plan_only_case(case):
+            events.append(_task_skipped(
+                "gripper_close",
+                "task.moveit.execute=false; gripper command was not sent",
+            ))
+        else:
+            events.append(_send_gripper(node, context, case, "close", timeout))
+        events.append(_gazebo_attach_object(case, timeout))
     if task_type == "pick_place" and index == last_index:
-        events.append(_task_event("detach_object", True, "logical MoveIt detach point reached"))
-        events.append(_send_gripper(node, context, case, "open", timeout))
-        events.append(_task_event("verify_object_pose", True, f"target region={region_name}"))
+        events.append(_gazebo_detach_object(case, timeout, "detach_object"))
+        if _is_plan_only_case(case):
+            events.append(_task_skipped(
+                "gripper_open",
+                "task.moveit.execute=false; gripper command was not sent",
+            ))
+        else:
+            events.append(_send_gripper(node, context, case, "open", timeout))
+        events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_object_pose"))
     if task_type == "fixture_to_pallet" and index == 0:
-        events.append(_task_event("attach_workpiece", True, "logical fixture attach point reached"))
+        events.append(_gazebo_attach_object(case, timeout, "attach_workpiece"))
     if task_type == "fixture_to_pallet" and index == last_index:
-        events.append(_task_event("detach_workpiece", True, "logical pallet detach point reached"))
-        events.append(_task_event("verify_gazebo_pose", True, f"target region={region_name}"))
+        events.append(_gazebo_detach_object(case, timeout, "detach_workpiece"))
+        events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_gazebo_pose"))
     if task_type == "sensor_calibration":
-        events.append(_task_event("capture_sensor_sample", True, f"region={region_name}"))
+        events.append(_task_action_not_implemented(
+            case,
+            "capture_sensor_sample",
+            f"sensor sample capture for region '{region_name}' is not implemented",
+        ))
     if task_type == "conveyor_sorting" and index == last_index:
-        events.append(_task_event("verify_sorted_bin", True, f"target region={region_name}"))
+        events.append(_task_action_not_implemented(
+            case,
+            "verify_sorted_bin",
+            f"sorted-bin pose verification for target region '{region_name}' is not implemented",
+        ))
     return events
 
 
@@ -1533,16 +1585,249 @@ def _publish_float64(node, topic, value, timeout, name):
         return _task_event(name, False, str(exc))
 
 
-def _task_event(name, ok, detail):
+def _gazebo_attach_object(case, timeout, name="attach_object"):
+    return _gazebo_detachable_joint_command(case, "attach", timeout, name)
+
+
+def _gazebo_detach_object(case, timeout, name="detach_object"):
+    return _gazebo_detachable_joint_command(case, "detach", timeout, name)
+
+
+def _gazebo_detachable_joint_command(case, action, timeout, name):
+    if _is_plan_only_case(case):
+        return _task_skipped(
+            name,
+            f"task.moveit.execute=false; Gazebo detachable joint {action} was not sent",
+        )
+    obj = _task_object(case)
+    model = str(obj.get("model", "")).strip()
+    if not model:
+        return _task_event(name, False, "task.object.model is required for Gazebo detachable joint")
+    if shutil.which("gz") is None:
+        return _task_event(name, False, "gz command is not available")
+
+    topics = detachable_joint_topics(case)
+    topic = topics[action]
+    if not topic_exists(topic, timeout):
+        return _task_event(
+            name,
+            False,
+            f"Gazebo detachable joint topic is not available: {topic}",
+            data={"topic": topic, "model": model, "action": action},
+        )
+    try:
+        result = publish_empty(topic, timeout)
+    except Exception as exc:
+        return _task_event(
+            name,
+            False,
+            f"failed to publish Gazebo detachable joint {action}: {exc}",
+            data={"topic": topic, "model": model, "action": action},
+        )
+    if not result["ok"]:
+        return _task_event(
+            name,
+            False,
+            f"Gazebo detachable joint {action} publish failed: {result['output']}",
+            data={"topic": topic, "model": model, "action": action, "returncode": result["returncode"]},
+        )
+
+    state = _detachable_joint_state(topics["state"], timeout)
+    expected = action == "attach"
+    if state is not None and state != expected:
+        return _task_event(
+            name,
+            False,
+            f"Gazebo detachable joint state mismatch after {action}: expected {expected}, got {state}",
+            data={"topic": topic, "state_topic": topics["state"], "model": model, "state": state},
+        )
+
+    detail = f"Gazebo detachable joint {action} command published for model={model}"
+    if state is None:
+        detail += "; state sample unavailable"
+    return _task_event(
+        name,
+        True,
+        detail,
+        data={"topic": topic, "state_topic": topics["state"], "model": model, "action": action, "state": state},
+    )
+
+
+def _detachable_joint_state(topic, timeout):
+    if not topic or not topic_exists(topic, timeout):
+        return None
+    payload = topic_json_once(topic, min(float(timeout), 1.0))
+    if not isinstance(payload, dict):
+        return None
+    if "data" in payload:
+        return bool(payload["data"])
+    if "value" in payload:
+        return bool(payload["value"])
+    return None
+
+
+def _verify_gazebo_object_pose(case, region_name, timeout, name):
+    if _is_plan_only_case(case):
+        return _task_skipped(
+            name,
+            f"task.moveit.execute=false; Gazebo object pose check for region '{region_name}' was not run",
+        )
+    obj = _task_object(case)
+    model = str(obj.get("model", "")).strip()
+    if not model:
+        return _task_event(name, False, "task.object.model is required for Gazebo pose verification")
+    if shutil.which("gz") is None:
+        return _task_event(name, False, "gz command is not available")
+
+    target_region = _object_target_region(case, region_name)
+    try:
+        region = case["scene"].regions[target_region]
+    except KeyError:
+        return _task_event(
+            name,
+            False,
+            f"object target region '{target_region}' is not defined in scene",
+            data={"model": model, "region": target_region},
+        )
+
+    world_name = str(case["scene"].world["name"])
+    pose = wait_for_model_pose(world_name, model, min(float(timeout), 5.0))
+    if pose is None:
+        return _task_event(
+            name,
+            False,
+            f"Gazebo pose for model '{model}' was not available on world '{world_name}'",
+            data={"model": model, "world": world_name, "region": target_region},
+        )
+
+    point = (
+        pose["position"]["x"],
+        pose["position"]["y"],
+        pose["position"]["z"],
+    )
+    tolerance = float(obj.get("pose_tolerance_m", case["pass_criteria"]["position_tolerance_m"]))
+    ok = _point_in_region(point, region, tolerance)
+    center = _region_center(region)
+    error = _distance(point, center)
+    detail = (
+        f"model={model} target_region={target_region} "
+        f"position=({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}) "
+        f"center_error={error:.3f}m tolerance={tolerance:.3f}m"
+    )
+    return _task_event(
+        name,
+        ok,
+        detail,
+        data={
+            "model": model,
+            "world": world_name,
+            "region": target_region,
+            "position": list(point),
+            "region_min": list(region.min_bounds),
+            "region_max": list(region.max_bounds),
+            "tolerance_m": tolerance,
+            "center_error_m": error,
+        },
+    )
+
+
+def _task_object(case):
+    task = case.get("task", {})
+    obj = task.get("object", {}) if isinstance(task, dict) else {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _object_target_region(case, fallback_region_name):
+    obj = _task_object(case)
+    for key in ("target_region", "place_region", "goal_region"):
+        if obj.get(key):
+            return str(obj[key])
+    if case.get("task_type") == "pick_place" and "place_target" in case["scene"].regions:
+        return "place_target"
+    return str(fallback_region_name)
+
+
+def _point_in_region(point, region, tolerance):
+    return all(
+        float(region.min_bounds[index]) - tolerance
+        <= float(point[index])
+        <= float(region.max_bounds[index]) + tolerance
+        for index in range(3)
+    )
+
+
+def _region_center(region):
+    return tuple(
+        (float(region.min_bounds[index]) + float(region.max_bounds[index])) / 2.0
+        for index in range(3)
+    )
+
+
+def _is_plan_only_case(case):
+    return not bool(case.get("moveit", {}).get("execute", True))
+
+
+def _task_skipped(name, detail):
+    return _task_event(
+        name,
+        True,
+        detail,
+        status="SKIPPED",
+        data={"skipped": True, "reason": str(detail)},
+    )
+
+
+def _task_action_not_implemented(case, name, detail):
+    if _is_plan_only_case(case):
+        return _task_skipped(
+            name,
+            f"task.moveit.execute=false; skipped because {detail}",
+        )
+    return _task_event(name, False, detail, status="FAIL")
+
+
+def _task_event(name, ok, detail, status=None, data=None):
+    status = str(status or ("PASS" if ok else "FAIL")).upper()
+    timestamp = time.time()
     event = {
         "name": str(name),
         "ok": bool(ok),
+        "status": status,
         "detail": str(detail),
-        "time": time.time(),
+        "message": str(detail),
+        "time": timestamp,
+        "timestamp": _timestamp_from_epoch(timestamp),
     }
+    if data:
+        event["data"] = dict(data)
+    if status == "SKIPPED":
+        event["skipped"] = True
     if not ok:
         event["error"] = str(detail)
     return event
+
+
+def _task_event_status(event):
+    status = event.get("status")
+    if status:
+        return str(status).upper()
+    return "PASS" if event.get("ok", True) else "FAIL"
+
+
+def _task_event_summary(events):
+    summary = {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
+    for event in events:
+        status = _task_event_status(event)
+        summary[status] = summary.get(status, 0) + 1
+    return summary
+
+
+def _timestamp_from_epoch(timestamp):
+    return (
+        datetime.fromtimestamp(float(timestamp), timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def _spin_until_future(node, future, timeout, sample_fn):

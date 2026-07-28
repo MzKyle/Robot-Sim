@@ -14,6 +14,7 @@ import time
 import yaml
 
 from robot_sim_bringup.common.registry import resolve_profile_path, resolve_validation_case_path
+from robot_sim_bringup.robot_domain.gazebo_actions import detachable_joint_xacro_args
 from robot_sim_bringup.robot_domain.task_runners import get_task_runner
 from robot_sim_bringup.robot_domain.validation_cases import load_validation_case
 
@@ -247,6 +248,7 @@ def run_case(args, runner):
         manifest["finished_at"] = _utc_now()
         manifest["passed"] = metrics.get("passed", False)
         manifest["exit_code"] = exit_code
+        _write_events(run_dir, manifest, metrics)
         manifest["artifacts"] = _artifact_manifest(run_dir)
         _write_json(run_dir / "metrics.json", metrics)
         _write_json(run_dir / "manifest.json", manifest)
@@ -340,10 +342,20 @@ def _write_effective_profile(case, effective, run_dir):
     raw["worlds"][world_name] = {
         "scene": _scene_spec_for_yaml(case["scene_spec"]),
     }
+    _configure_detachable_joint_xacro(raw, case)
     path = run_dir / "effective_profile.yaml"
     with path.open("w", encoding="utf-8") as handle:
         yaml.safe_dump(raw, handle, sort_keys=False)
     return path
+
+
+def _configure_detachable_joint_xacro(profile_raw, case):
+    if str(profile_raw.get("metadata", {}).get("robot_name", "")).lower() != "panda":
+        return
+    args = detachable_joint_xacro_args(case)
+    if not args:
+        return
+    profile_raw.setdefault("robot", {}).setdefault("xacro_args", {}).update(args)
 
 
 def _scene_spec_for_yaml(scene_spec):
@@ -622,6 +634,7 @@ def _validation_metrics_summary(validation_metrics):
         "phases": validation_metrics.get("phases", []),
         "business_actions": validation_metrics.get("business_actions", []),
         "task_events": validation_metrics.get("task_events", []),
+        "task_event_summary": validation_metrics.get("task_event_summary", {}),
         "adapter_health": validation_metrics.get("adapter_health", []),
         "module_services": validation_metrics.get("module_services", []),
         "module_topics": validation_metrics.get("module_topics", []),
@@ -687,12 +700,12 @@ def _render_markdown_report(manifest, metrics):
         "",
         "## Task Events",
         "",
-        "| Event | OK | Detail |",
+        "| Event | Status | Detail |",
         "| --- | --- | --- |",
     ])
     for event in metrics.get("task_events", []):
         lines.append(
-            f"| {event.get('name', '')} | {event.get('ok', '')} | `{event.get('detail', '')}` |"
+            f"| {event.get('name', '')} | {_event_status(event)} | `{event.get('detail', '')}` |"
         )
 
     if _has_module_metrics(metrics):
@@ -812,9 +825,11 @@ def _render_html_report(markdown_text):
 def _artifact_manifest(run_dir):
     rosbag_entries = list((run_dir / "rosbag").glob("*/metadata.yaml"))
     rosbag = str(rosbag_entries[0].parent) if rosbag_entries else ""
+    events_path = run_dir / "events.ndjson"
     return {
         "manifest": str(run_dir / "manifest.json"),
         "metrics": str(run_dir / "metrics.json"),
+        "events": str(events_path) if events_path.exists() else "",
         "effective_case": str(run_dir / "effective_case.yaml"),
         "effective_profile": str(run_dir / "effective_profile.yaml"),
         "report_md": str(run_dir / "report.md"),
@@ -886,6 +901,57 @@ def _load_json_file(path):
         return json.load(handle)
 
 
+def _write_events(run_dir, manifest, metrics):
+    path = run_dir / "events.ndjson"
+    run_id = Path(manifest.get("run_dir") or run_dir).name
+    metrics.setdefault("artifacts", {})["events"] = str(path)
+    sequence = 0
+    with open(path, "w", encoding="utf-8") as handle:
+        for step in metrics.get("steps", []):
+            sequence += 1
+            event = {
+                "run_id": run_id,
+                "sequence": sequence,
+                "timestamp": step.get("finished_at") or step.get("started_at") or _utc_now(),
+                "scope": "step",
+                "name": str(step.get("name", "")),
+                "status": str(step.get("status") or _step_status(step.get("passed", False))),
+                "message": str(step.get("message") or step.get("error") or ""),
+                "data": {
+                    "log": step.get("log", ""),
+                    "returncode": step.get("returncode"),
+                    "duration_sec": step.get("duration_sec"),
+                },
+            }
+            handle.write(json.dumps(event, sort_keys=True) + "\n")
+        for event in metrics.get("task_events", []):
+            sequence += 1
+            normalized = {
+                "run_id": run_id,
+                "sequence": sequence,
+                "timestamp": str(event.get("timestamp") or _utc_now()),
+                "scope": "task",
+                "name": str(event.get("name", "")),
+                "status": _event_status(event),
+                "message": str(event.get("message") or event.get("detail") or ""),
+                "data": dict(event.get("data", {})),
+            }
+            if event.get("error"):
+                normalized["data"]["error"] = event["error"]
+            handle.write(json.dumps(normalized, sort_keys=True) + "\n")
+        sequence += 1
+        handle.write(json.dumps({
+            "run_id": run_id,
+            "sequence": sequence,
+            "timestamp": manifest.get("finished_at") or _utc_now(),
+            "scope": "run",
+            "name": "run_finished",
+            "status": "PASS" if metrics.get("passed") else "FAIL",
+            "message": str(metrics.get("error", "")),
+            "data": {"exit_code": manifest.get("exit_code")},
+        }, sort_keys=True) + "\n")
+
+
 def _write_json(path, value):
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(value, handle, indent=2, sort_keys=True)
@@ -898,6 +964,13 @@ def _utc_now():
 
 def _step_status(passed):
     return "PASS" if passed else "FAIL"
+
+
+def _event_status(event):
+    status = event.get("status")
+    if status:
+        return str(status).upper()
+    return "PASS" if event.get("ok", True) else "FAIL"
 
 
 def _safe_id(value):

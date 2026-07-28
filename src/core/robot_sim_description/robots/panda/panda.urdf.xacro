@@ -17,6 +17,13 @@
   <xacro:arg name="enable_depth" default="false"/>
   <xacro:arg name="enable_lidar" default="false"/>
   <xacro:arg name="enable_imu" default="false"/>
+  <xacro:arg name="enable_detachable_joint" default="false"/>
+  <xacro:arg name="detachable_parent_link" default="panda_link8"/>
+  <xacro:arg name="detachable_child_model" default=""/>
+  <xacro:arg name="detachable_child_link" default="link"/>
+  <xacro:arg name="detachable_attach_topic" default="/robot_sim/grasp/attach"/>
+  <xacro:arg name="detachable_detach_topic" default="/robot_sim/grasp/detach"/>
+  <xacro:arg name="detachable_state_topic" default="/robot_sim/grasp/state"/>
 
   <xacro:property name="prefix" value="$(arg prefix)"/>
   <xacro:property name="hardware_plugin" value="$(arg hardware_plugin)"/>
@@ -26,6 +33,26 @@
   <xacro:property name="PI" value="3.141592653589793"/>
   <xacro:property name="mesh_root" value="$(arg mesh_root)"/>
   <xacro:property name="camera_mesh" value="$(arg camera_mesh)"/>
+  <xacro:property name="enable_detachable_joint" value="$(arg enable_detachable_joint)"/>
+  <xacro:property name="detachable_parent_link" value="$(arg detachable_parent_link)"/>
+  <xacro:property name="detachable_child_model" value="$(arg detachable_child_model)"/>
+  <xacro:property name="detachable_child_link" value="$(arg detachable_child_link)"/>
+  <xacro:property name="detachable_attach_topic" value="$(arg detachable_attach_topic)"/>
+  <xacro:property name="detachable_detach_topic" value="$(arg detachable_detach_topic)"/>
+  <xacro:property name="detachable_state_topic" value="$(arg detachable_state_topic)"/>
+
+  <xacro:if value="${enable_detachable_joint}">
+    <gazebo>
+      <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
+        <parent_link>${detachable_parent_link}</parent_link>
+        <child_model>${detachable_child_model}</child_model>
+        <child_link>${detachable_child_link}</child_link>
+        <attach_topic>${detachable_attach_topic}</attach_topic>
+        <detach_topic>${detachable_detach_topic}</detach_topic>
+        <output_topic>${detachable_state_topic}</output_topic>
+      </plugin>
+    </gazebo>
+  </xacro:if>
 
   <link name="${prefix}world"/>
 
