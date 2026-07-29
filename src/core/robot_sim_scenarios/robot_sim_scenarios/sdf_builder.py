@@ -149,10 +149,10 @@ def _append_model(world: ET.Element, spec: Mapping[str, Any]) -> None:
 
         if spec["collision"] and not spec["visual_only"]:
             collision = ET.SubElement(link, "collision", name="collision")
-            _append_geometry(collision, spec["geometry"])
+            _append_geometry(collision, _collision_geometry(spec))
 
         visual = ET.SubElement(link, "visual", name="visual")
-        _append_geometry(visual, spec["geometry"])
+        _append_geometry(visual, _visual_geometry(spec))
         _append_material(visual, spec["material"])
 
     for plugin_spec in spec.get("plugins", []):
@@ -184,12 +184,12 @@ def _append_link(model: ET.Element, spec: Mapping[str, Any]) -> None:
     if "inertial" in spec:
         _append_inertial(link, spec["inertial"])
 
-    if "geometry" in spec:
+    if _has_simple_geometry(spec):
         if spec["collision"] and not spec["visual_only"]:
             collision = ET.SubElement(link, "collision", name="collision")
-            _append_geometry(collision, spec["geometry"])
+            _append_geometry(collision, _collision_geometry(spec))
         visual = ET.SubElement(link, "visual", name="visual")
-        _append_geometry(visual, spec["geometry"])
+        _append_geometry(visual, _visual_geometry(spec))
         _append_material(visual, spec["material"])
 
     for collision_spec in spec.get("collisions", []):
@@ -257,6 +257,11 @@ def _append_geometry(parent: ET.Element, spec: Mapping[str, Any]) -> None:
         plane = ET.SubElement(geometry, "plane")
         _append_text(plane, "normal", spec["normal"])
         _append_text(plane, "size", spec["size"])
+    elif geometry_type == "mesh":
+        mesh = ET.SubElement(geometry, "mesh")
+        _append_text(mesh, "uri", spec["uri"])
+        if "scale" in spec:
+            _append_text(mesh, "scale", spec["scale"])
     else:
         raise RuntimeError(f"Unsupported geometry type: {geometry_type}")
 
@@ -264,7 +269,34 @@ def _append_geometry(parent: ET.Element, spec: Mapping[str, Any]) -> None:
 def _append_material(parent: ET.Element, spec: Mapping[str, Any]) -> None:
     material = ET.SubElement(parent, "material")
     for key, value in spec.items():
-        _append_text(material, key, value)
+        if key == "pbr":
+            _append_pbr(material, value)
+        else:
+            _append_text(material, key, value)
+
+
+def _append_pbr(parent: ET.Element, spec: Mapping[str, Any]) -> None:
+    pbr = ET.SubElement(parent, "pbr")
+    for workflow_name, workflow_spec in spec.items():
+        workflow = ET.SubElement(pbr, str(workflow_name))
+        for key, value in workflow_spec.items():
+            _append_text(workflow, key, value)
+
+
+def _has_simple_geometry(spec: Mapping[str, Any]) -> bool:
+    return any(key in spec for key in ("geometry", "visual_geometry", "collision_geometry"))
+
+
+def _visual_geometry(spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    if "visual_geometry" in spec:
+        return spec["visual_geometry"]
+    return spec["geometry"]
+
+
+def _collision_geometry(spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    if "collision_geometry" in spec:
+        return spec["collision_geometry"]
+    return spec["geometry"]
 
 
 def _append_children(parent: ET.Element, spec: Any) -> None:

@@ -336,7 +336,7 @@ def collision_primitives_from_scene(
                 link_pose = _pose_value(link.get("pose"), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                 base_pose = compose_pose(model_pose, link_pose)
                 if (
-                    "geometry" in link
+                    _has_collision_geometry(link)
                     and bool(link.get("collision", False))
                     and not bool(link.get("visual_only", False))
                 ):
@@ -347,7 +347,7 @@ def collision_primitives_from_scene(
                         "collision",
                         tags,
                         base_pose,
-                        link["geometry"],
+                        _collision_geometry(link),
                     )
                 for collision in link.get("collisions", []):
                     collision_pose = _pose_value(
@@ -373,7 +373,7 @@ def collision_primitives_from_scene(
                 "collision",
                 tags,
                 model_pose,
-                raw["geometry"],
+                _collision_geometry(raw),
             )
 
     return primitives
@@ -543,6 +543,16 @@ def _normalized_geometry(geometry):
             "length": float(geometry["length"]),
         }
     raise RuntimeError(f"Unsupported validation collision geometry: {geometry_type}")
+
+
+def _collision_geometry(raw):
+    if "collision_geometry" in raw:
+        return raw["collision_geometry"]
+    return raw["geometry"]
+
+
+def _has_collision_geometry(raw):
+    return "collision_geometry" in raw or "geometry" in raw
 
 
 def _pose_value(value, default):

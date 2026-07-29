@@ -39,6 +39,7 @@ from robot_sim_bringup.sim_smoke_helper import (
 )
 from robot_sim_bringup.task_runners import get_task_runner
 from robot_sim_bringup.validation_cases import load_validation_case
+from robot_sim_bringup.validation_cases import collision_primitives_from_scene
 
 
 def test_builtin_v3_profiles_and_cases_validate():
@@ -194,6 +195,68 @@ def test_module_topic_expectation_predicates():
     assert _matches_expectation("RUNNING", {"contains": "RUN"})[0] is True
     assert _matches_expectation(0.012, {"abs_max": 0.02})[0] is True
     assert _matches_expectation(None, {"exists": True})[0] is False
+
+
+def test_collision_primitives_use_explicit_lowpoly_collision_geometry():
+    scene = SimpleNamespace(
+        objects=[
+            SimpleNamespace(
+                name="decorated_fixture",
+                object_type="model",
+                tags=("fixture",),
+                raw={
+                    "static": True,
+                    "collision": True,
+                    "visual_only": False,
+                    "pose": [0.4, 0.1, 0.2, 0.0, 0.0, 0.0],
+                    "visual_geometry": {
+                        "type": "mesh",
+                        "uri": "model://fixture/meshes/high_detail.obj",
+                        "scale": [1.0, 1.0, 1.0],
+                    },
+                    "collision_geometry": {
+                        "type": "box",
+                        "size": [0.30, 0.20, 0.10],
+                    },
+                },
+            ),
+            SimpleNamespace(
+                name="decorated_station",
+                object_type="model",
+                tags=("fixture",),
+                raw={
+                    "static": True,
+                    "pose": [0.7, -0.1, 0.2, 0.0, 0.0, 0.0],
+                    "links": [
+                        {
+                            "name": "station_link",
+                            "pose": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+                            "collision": True,
+                            "visual_only": False,
+                            "visual_geometry": {
+                                "type": "mesh",
+                                "uri": "model://station/meshes/high_detail.obj",
+                            },
+                            "collision_geometry": {
+                                "type": "cylinder",
+                                "radius": 0.04,
+                                "length": 0.20,
+                            },
+                        },
+                    ],
+                },
+            ),
+        ],
+    )
+
+    primitives = collision_primitives_from_scene(scene)
+
+    assert [primitive["id"] for primitive in primitives] == [
+        "decorated_fixture_link_collision",
+        "decorated_station_station_link_collision",
+    ]
+    assert primitives[0]["geometry"] == {"type": "box", "size": [0.30, 0.20, 0.10]}
+    assert primitives[1]["geometry"] == {"type": "cylinder", "radius": 0.04, "length": 0.20}
 
 
 def test_controller_spawners_share_one_group_activation_process():

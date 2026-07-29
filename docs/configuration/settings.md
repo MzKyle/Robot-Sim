@@ -91,6 +91,56 @@ generators:
       size: [0.12, 0.12, 0.20]
 ```
 
+几何和材质支持两种层级：
+
+- 简单对象可用 `geometry`，也可拆成 `visual_geometry` 和 `collision_geometry`。规划场景和
+  Gazebo collision 使用 `collision_geometry`，显示使用 `visual_geometry`。
+- 复杂对象可用 `links[].collisions[]` 和 `links[].visuals[]`，适合桌子、托盘、安全围栏等
+  由多个低模 collision 和高质量 visual 组合的资产。
+- `geometry.type` 支持 `box`、`cylinder`、`plane` 和 `mesh`。mesh 使用 SDF URI，例如
+  `model://tabletop_pick_place/meshes/shallow_tray.obj`，可选 `scale: [x, y, z]`。
+- `material.pbr.metal` 可声明 Gazebo Ogre2 PBR 字段，例如 `metalness`、`roughness`，
+  以及 `albedo_map`、`normal_map`、`roughness_map`、`metalness_map`。
+
+示例：
+
+```yaml
+- name: parts_tray
+  type: model
+  static: true
+  pose: [1.15, -0.38, 0.462, 0.0, 0.0, 0.0]
+  tags: [tray, visual_marker, noncritical]
+  links:
+    - name: tray_link
+      pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      collisions:
+        - name: tray_lowpoly_collision
+          pose: [0.0, 0.0, 0.014, 0.0, 0.0, 0.0]
+          geometry: {type: box, size: [0.56, 0.36, 0.028]}
+      visuals:
+        - name: tray_visual_mesh
+          pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+          geometry:
+            type: mesh
+            uri: model://tabletop_pick_place/meshes/shallow_tray.obj
+            scale: [0.56, 0.36, 0.055]
+          material:
+            ambient: [0.09, 0.10, 0.11, 1.0]
+            diffuse: [0.16, 0.17, 0.18, 1.0]
+            specular: [0.34, 0.34, 0.32, 1.0]
+            pbr:
+              metal:
+                metalness: 0.65
+                roughness: 0.36
+```
+
+下载型高画质装饰资产应标记为 `type: include`、`optional: true` 和 `tags: [optional]`。
+默认不会写入生成的 world，避免无网环境或 CI 被 Gazebo Fuel 下载阻塞。需要显示这些资产时：
+
+```bash
+python src/core/robot_sim_scenarios/examples/load_scene.py --scene tabletop_pick_place --enable-fuel
+```
+
 ## validation_case
 
 `validation_case` 描述一次完整 v3 验收。
