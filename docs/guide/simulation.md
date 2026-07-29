@@ -82,9 +82,12 @@ ros2 run robot_sim_bringup run_case --case empty_motion --mode mock --no-rosbag 
 validation case 使用 `run_case` 执行，并生成报告、metrics、日志和 rosbag：
 
 ```bash
+ros2 run robot_sim_bringup run_case --case panda_pick_place --output-dir robot_sim_runs --no-rosbag
 ros2 run robot_sim_bringup run_case --case empty_motion --output-dir robot_sim_runs
 ros2 run robot_sim_bringup run_case --case industrial_fixture_to_pallet --output-dir robot_sim_runs
 ros2 run robot_sim_bringup run_case --case industrial_obstacle_clearance --output-dir robot_sim_runs
 ```
+
+`panda_pick_place` 是当前推荐的真实演示基线：它会在 Gazebo 中执行 Panda 抓取、搬运、释放、attach/detach 和最终物体位姿验证。每次运行的 `report.html` 是可直接分享的结构化报告，包含状态卡片、阶段表、业务动作、任务事件、指标和 artifact 链接。
 
 更多说明见 [快速上手](quick-start.md) 和 [测试验收](../workflow/testing.md)。

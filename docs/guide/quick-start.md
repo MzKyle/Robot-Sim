@@ -98,6 +98,35 @@ robot_sim_runs/<UTC timestamp>_<case>_<profile>/
 
 ## 5. 跑工业用例
 
+先跑 Panda 的真实 pick-place 闭环，适合作为项目演示和功能验收基线：
+
+```bash
+ros2 run robot_sim_bringup run_case \
+  --case panda_pick_place \
+  --output-dir robot_sim_runs \
+  --no-rosbag \
+  --timeout 120
+```
+
+这个用例会启动 Gazebo、Panda 控制链、传感器、MoveIt smoke 检查，并执行完整业务流程：
+
+- 6 段 pick/place 轨迹；
+- 夹爪打开、闭合、释放；
+- Gazebo DetachableJoint attach/detach；
+- 物体最终位姿验证；
+- `report.html`、`metrics.json`、`events.ndjson` 和日志产物。
+
+通过后打开最新报告：
+
+```bash
+latest_run="$(ls -td robot_sim_runs/*_panda_pick_place_panda | head -1)"
+xdg-open "${latest_run}/report.html"
+```
+
+报告首页会显示通过/失败状态、关键指标卡片、运行步骤、业务动作、任务事件、传感器频率和 artifact 链接。
+
+也可以继续跑工业场景用例：
+
 ```bash
 ros2 run robot_sim_bringup run_case \
   --case industrial_obstacle_clearance \

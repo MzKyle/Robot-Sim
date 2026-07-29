@@ -647,7 +647,7 @@ def _validation_metrics_summary(validation_metrics):
 def _write_reports(run_dir, manifest, metrics):
     report_md = _render_markdown_report(manifest, metrics)
     (run_dir / "report.md").write_text(report_md, encoding="utf-8")
-    report_html = _render_html_report(report_md)
+    report_html = _render_html_report(manifest, metrics)
     (run_dir / "report.html").write_text(report_html, encoding="utf-8")
 
 
@@ -808,18 +808,348 @@ def _render_markdown_report(manifest, metrics):
     return "\n".join(lines)
 
 
-def _render_html_report(markdown_text):
-    escaped = html.escape(markdown_text)
+def _render_html_report(manifest, metrics):
+    status = "PASS" if metrics.get("passed") else "FAIL"
+    run_dir = Path(manifest.get("run_dir", ""))
+    title = f"robot_sim Validation Report · {manifest.get('case', {}).get('name', '')}"
+    cards = [
+        ("Plan Success", _format_percent(metrics.get("plan_success_rate"))),
+        ("Execution", _format_duration(metrics.get("execution_time_sec"))),
+        ("Goal Error", _format_number(metrics.get("goal_position_error_m"), "m")),
+        ("Controller Error", _format_number(metrics.get("max_controller_error_rad"), "rad")),
+        ("TF", "OK" if metrics.get("tf_ok") else ("FAIL" if metrics.get("tf_ok") is False else "n/a")),
+        ("Task Events", _task_event_summary_text(metrics.get("task_event_summary", {}))),
+    ]
+    return "\n".join([
+        "<!doctype html>",
+        "<html lang=\"zh-CN\">",
+        "<head>",
+        "  <meta charset=\"utf-8\">",
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        f"  <title>{html.escape(title)}</title>",
+        "  <style>",
+        _report_css(),
+        "  </style>",
+        "</head>",
+        "<body>",
+        "  <main class=\"report-shell\">",
+        "    <section class=\"hero\">",
+        "      <div>",
+        "        <p class=\"eyebrow\">robot_sim validation report</p>",
+        f"        <h1>{html.escape(manifest.get('case', {}).get('name', 'unknown'))}</h1>",
+        f"        <p class=\"subtitle\">{html.escape(manifest.get('case', {}).get('description', '') or 'Simulation validation run')}</p>",
+        "      </div>",
+        f"      <div class=\"status-badge {_status_class(status)}\">{status}</div>",
+        "    </section>",
+        "    <section class=\"meta-grid\">",
+        _definition_card("Profile", manifest.get("launch", {}).get("profile", "")),
+        _definition_card("Mode", manifest.get("launch", {}).get("mode", "")),
+        _definition_card("Scene", manifest.get("scene", {}).get("name", "")),
+        _definition_card("Task", manifest.get("task", {}).get("type", metrics.get("task_type", ""))),
+        _definition_card("Started", manifest.get("started_at", "")),
+        _definition_card("Finished", manifest.get("finished_at", "")),
+        "    </section>",
+        _failure_html(metrics),
+        "    <section class=\"metric-grid\">",
+        *[_metric_card(label, value) for label, value in cards],
+        "    </section>",
+        _steps_html(metrics, run_dir),
+        _phases_html(metrics),
+        _business_actions_html(metrics),
+        _task_events_html(metrics),
+        _sensor_html(metrics),
+        _artifacts_html(manifest, run_dir),
+        "  </main>",
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def _report_css():
+    return """
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --panel: #ffffff;
+      --panel-soft: #f8fafc;
+      --text: #122033;
+      --muted: #637089;
+      --line: #dbe3ee;
+      --pass: #0f8a5f;
+      --pass-bg: #dff8ed;
+      --fail: #bf2f2f;
+      --fail-bg: #ffe4e4;
+      --skip: #8a6515;
+      --skip-bg: #fff2c6;
+      --accent: #2457d6;
+      --shadow: 0 18px 48px rgba(24, 39, 75, 0.10);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 12% 0%, rgba(36, 87, 214, 0.14), transparent 28rem),
+        linear-gradient(180deg, #f8fbff 0%, var(--bg) 100%);
+      color: var(--text);
+      font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .report-shell { width: min(1180px, calc(100% - 40px)); margin: 32px auto 56px; }
+    .hero {
+      display: flex; justify-content: space-between; gap: 24px; align-items: center;
+      padding: 32px; border-radius: 28px; background: linear-gradient(135deg, #17213b, #244fbf);
+      color: #fff; box-shadow: var(--shadow);
+    }
+    .eyebrow { margin: 0 0 8px; text-transform: uppercase; letter-spacing: 0.12em; font-size: 12px; opacity: 0.76; }
+    h1 { margin: 0; font-size: clamp(28px, 4vw, 46px); line-height: 1.05; }
+    h2 { margin: 0 0 16px; font-size: 20px; }
+    .subtitle { margin: 12px 0 0; max-width: 720px; color: rgba(255,255,255,0.78); }
+    .status-badge { border-radius: 999px; padding: 12px 18px; font-weight: 800; letter-spacing: 0.08em; }
+    .status-pass { background: var(--pass-bg); color: var(--pass); }
+    .status-fail { background: var(--fail-bg); color: var(--fail); }
+    .status-skipped { background: var(--skip-bg); color: var(--skip); }
+    .meta-grid, .metric-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-top: 18px;
+    }
+    .card, .section {
+      background: rgba(255,255,255,0.92); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 8px 28px rgba(24,39,75,0.06);
+    }
+    .card { padding: 16px; }
+    .label { margin: 0 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; }
+    .value { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+    .metric-value { font-size: 24px; line-height: 1.1; }
+    .section { margin-top: 18px; padding: 22px; overflow: hidden; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; background: var(--panel-soft); }
+    tr:last-child td { border-bottom: 0; }
+    code { background: #eef3fb; border-radius: 7px; padding: 2px 6px; }
+    .pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 800; }
+    .muted { color: var(--muted); }
+    .failure { border-color: rgba(191,47,47,0.35); background: var(--fail-bg); }
+    .detail { max-width: 520px; overflow-wrap: anywhere; }
+    @media (max-width: 720px) {
+      .hero { align-items: flex-start; flex-direction: column; padding: 24px; }
+      .section { padding: 16px; }
+      table { display: block; overflow-x: auto; }
+    }
+    """
+
+
+def _definition_card(label, value):
     return (
-        "<!doctype html>\n"
-        "<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        "<title>robot_sim validation report</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:980px;margin:32px auto;line-height:1.55;}"
-        "pre{white-space:pre-wrap;background:#f6f8fa;padding:16px;border-radius:6px;}</style>"
-        "</head><body><pre>"
-        + escaped
-        + "</pre></body></html>\n"
+        "      <article class=\"card\">"
+        f"<p class=\"label\">{html.escape(str(label))}</p>"
+        f"<p class=\"value\">{html.escape(str(value))}</p>"
+        "</article>"
     )
+
+
+def _metric_card(label, value):
+    return (
+        "      <article class=\"card\">"
+        f"<p class=\"label\">{html.escape(str(label))}</p>"
+        f"<p class=\"value metric-value\">{html.escape(str(value))}</p>"
+        "</article>"
+    )
+
+
+def _failure_html(metrics):
+    failures = list(metrics.get("validation_failures", []) or [])
+    if metrics.get("error"):
+        failures.insert(0, str(metrics["error"]))
+    if not failures:
+        return ""
+    rows = "".join(f"<li>{html.escape(str(failure))}</li>" for failure in failures)
+    return f"<section class=\"section failure\"><h2>Failure</h2><ul>{rows}</ul></section>"
+
+
+def _steps_html(metrics, run_dir):
+    rows = []
+    for step in metrics.get("steps", []):
+        status = str(step.get("status") or _step_status(step.get("passed"))).upper()
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(step.get('name', '')))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td>{html.escape(_format_duration(step.get('duration_sec')))}</td>"
+            f"<td>{_artifact_link(step.get('log', ''), run_dir)}</td>"
+            "</tr>"
+        )
+    return _table_section("Run Steps", ["Step", "Status", "Duration", "Log"], rows)
+
+
+def _phases_html(metrics):
+    rows = []
+    for index, phase in enumerate(metrics.get("phases", []), start=1):
+        status = "PASS" if phase.get("success") else "FAIL"
+        target = phase.get("target_pose", [])
+        target_text = ", ".join(_format_float(value) for value in target[:3]) if target else ""
+        rows.append(
+            "<tr>"
+            f"<td>{index}</td>"
+            f"<td>{html.escape(str(phase.get('region') or phase.get('name') or ''))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td>{html.escape(str(phase.get('execution_mode') or 'moveit_pose_goal'))}</td>"
+            f"<td>{html.escape(_format_duration(phase.get('execution_time_sec')))}</td>"
+            f"<td><code>{html.escape(target_text)}</code></td>"
+            "</tr>"
+        )
+    return _table_section("Validation Phases", ["#", "Region", "Status", "Mode", "Duration", "Target xyz"], rows)
+
+
+def _business_actions_html(metrics):
+    rows = []
+    for action in metrics.get("business_actions", []):
+        detail = ", ".join(
+            f"{key}={value}"
+            for key, value in action.items()
+            if key not in ("name", "type")
+        )
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(action.get('name', '')))}</td>"
+            f"<td>{html.escape(str(action.get('type', '')))}</td>"
+            f"<td class=\"detail\"><code>{html.escape(detail)}</code></td>"
+            "</tr>"
+        )
+    return _table_section("Business Actions", ["Action", "Type", "Detail"], rows)
+
+
+def _task_events_html(metrics):
+    rows = []
+    for event in metrics.get("task_events", []):
+        status = _event_status(event)
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(event.get('name', '')))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td class=\"detail\">{html.escape(str(event.get('detail', '')))}</td>"
+            "</tr>"
+        )
+    return _table_section("Task Events", ["Event", "Status", "Detail"], rows)
+
+
+def _sensor_html(metrics):
+    rows = []
+    for topic, values in sorted(metrics.get("sensor_hz", {}).items()):
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(topic))}</code></td>"
+            f"<td>{html.escape(_format_number(values.get('hz'), 'Hz'))}</td>"
+            f"<td>{html.escape(str(values.get('samples', '')))}</td>"
+            f"<td>{_status_pill('PASS' if values.get('ok') else 'FAIL')}</td>"
+            "</tr>"
+        )
+    return _table_section("Sensor Hz", ["Topic", "Hz", "Samples", "Status"], rows)
+
+
+def _artifacts_html(manifest, run_dir):
+    artifacts = manifest.get("artifacts", {})
+    rows = []
+    labels = {
+        "manifest": "Manifest",
+        "metrics": "Metrics",
+        "events": "Events",
+        "effective_case": "Effective Case",
+        "effective_profile": "Effective Profile",
+        "report_md": "Markdown Report",
+        "robot_urdf": "Robot URDF",
+        "simulation_log": "Simulation Log",
+        "rosbag": "Rosbag",
+    }
+    for key, label in labels.items():
+        value = artifacts.get(key, "")
+        if not value:
+            continue
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(label)}</td>"
+            f"<td>{_artifact_link(value, run_dir)}</td>"
+            "</tr>"
+        )
+    return _table_section("Artifacts", ["Artifact", "Path"], rows)
+
+
+def _table_section(title, headers, rows):
+    if not rows:
+        return (
+            f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
+            "<p class=\"muted\">No data recorded.</p></section>"
+        )
+    head = "".join(f"<th>{html.escape(str(header))}</th>" for header in headers)
+    body = "\n".join(rows)
+    return (
+        f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
+        f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></section>"
+    )
+
+
+def _status_pill(status):
+    status = str(status or "").upper()
+    return f"<span class=\"pill {_status_class(status)}\">{html.escape(status)}</span>"
+
+
+def _status_class(status):
+    status = str(status or "").upper()
+    if status == "PASS":
+        return "status-pass"
+    if status == "SKIPPED":
+        return "status-skipped"
+    return "status-fail"
+
+
+def _artifact_link(value, run_dir):
+    value = str(value or "")
+    if not value:
+        return ""
+    label = value
+    href = value
+    try:
+        path = Path(value)
+        if path.is_absolute() and run_dir:
+            href = os.path.relpath(path, run_dir)
+            label = href
+    except Exception:
+        pass
+    return f"<a href=\"{html.escape(href, quote=True)}\"><code>{html.escape(label)}</code></a>"
+
+
+def _task_event_summary_text(summary):
+    if not summary:
+        return "n/a"
+    return " / ".join(
+        f"{key} {summary.get(key, 0)}"
+        for key in ("PASS", "FAIL", "SKIPPED")
+        if key in summary
+    )
+
+
+def _format_duration(value):
+    if isinstance(value, (int, float)):
+        return f"{value:.2f}s"
+    return ""
+
+
+def _format_percent(value):
+    if isinstance(value, (int, float)):
+        return f"{value * 100:.0f}%"
+    return "n/a"
+
+
+def _format_number(value, unit=""):
+    if isinstance(value, (int, float)):
+        suffix = f" {unit}" if unit else ""
+        return f"{value:.3f}{suffix}"
+    return "n/a"
+
+
+def _format_float(value):
+    if isinstance(value, (int, float)):
+        return f"{value:.3f}"
+    return str(value)
 
 
 def _artifact_manifest(run_dir):

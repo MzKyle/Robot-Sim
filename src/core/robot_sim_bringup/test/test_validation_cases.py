@@ -22,7 +22,7 @@ from robot_sim_bringup.robot_domain.gazebo_actions import (
     model_pose_from_pose_info,
 )
 import robot_sim_bringup.robot_domain.sim_smoke_helper as smoke_helper
-from robot_sim_bringup.run_case import CommandRunner, FAILURE, run_case, _write_events
+from robot_sim_bringup.run_case import CommandRunner, FAILURE, run_case, _render_html_report, _write_events
 from robot_sim_bringup.scaffold_robot import scaffold_robot
 from robot_sim_bringup.schema_validation import validate_config_schema
 from robot_sim_bringup.sim_config_loader import load_sim_profile
@@ -427,6 +427,56 @@ def test_write_events_ndjson_records_steps_task_events_and_run_status(tmp_path):
     assert lines[1]["status"] == "FAIL"
     assert lines[2]["name"] == "run_finished"
     assert metrics["artifacts"]["events"] == str(tmp_path / "events.ndjson")
+
+
+def test_html_report_renders_structured_dashboard_with_relative_artifact_links(tmp_path):
+    manifest = {
+        "case": {"name": "panda_pick_place", "description": "demo case"},
+        "launch": {"profile": "panda", "mode": "full"},
+        "scene": {"name": "tabletop_pick_place"},
+        "task": {"type": "pick_place"},
+        "started_at": "2026-07-28T01:00:00Z",
+        "finished_at": "2026-07-28T01:01:00Z",
+        "run_dir": str(tmp_path),
+        "artifacts": {
+            "metrics": str(tmp_path / "metrics.json"),
+            "simulation_log": str(tmp_path / "logs" / "sim.launch.log"),
+        },
+    }
+    metrics = {
+        "passed": True,
+        "plan_success_rate": 1.0,
+        "execution_time_sec": 12.345,
+        "goal_position_error_m": 0.061,
+        "max_controller_error_rad": 0.199,
+        "tf_ok": True,
+        "task_event_summary": {"PASS": 2, "FAIL": 0, "SKIPPED": 0},
+        "steps": [
+            {"name": "preflight", "status": "PASS", "duration_sec": 0.1, "log": str(tmp_path / "logs" / "preflight.log")},
+        ],
+        "phases": [
+            {
+                "region": "pick_pregrasp",
+                "success": True,
+                "execution_mode": "joint_trajectory",
+                "execution_time_sec": 4.2,
+                "target_pose": [0.5, 0.0, 0.65],
+            }
+        ],
+        "business_actions": [{"name": "attach_object", "type": "moveit_attach", "object": "pick_red_cube"}],
+        "task_events": [_task_event("attach_object", True, "attached")],
+        "sensor_hz": {"/camera/color/image_raw": {"hz": 30.0, "samples": 10, "ok": True}},
+    }
+
+    html = _render_html_report(manifest, metrics)
+
+    assert "<pre>" not in html
+    assert "metric-grid" in html
+    assert "Validation Phases" in html
+    assert "Task Events" in html
+    assert "status-pass" in html
+    assert 'href="metrics.json"' in html
+    assert 'href="logs/sim.launch.log"' in html
 
 
 def _passing_validation_metrics(task_events):
