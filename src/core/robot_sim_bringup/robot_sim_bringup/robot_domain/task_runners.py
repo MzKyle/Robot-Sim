@@ -76,15 +76,31 @@ class PickPlaceRunner(TaskRunner):
 
     def business_actions(self, case):
         task = case.get("task", {})
-        return [
-            {"name": "open_gripper", "controller": task.get("gripper", {}).get("controller", ""), "type": "gripper"},
-            {"name": "move_to_pick", "region": task.get("pick_region", ""), "type": "moveit_pose_goal"},
-            {"name": "close_gripper", "controller": task.get("gripper", {}).get("controller", ""), "type": "gripper"},
-            {"name": "attach_object", "object": task.get("object", {}).get("model", ""), "type": "moveit_attach"},
-            {"name": "move_to_place", "region": task.get("place_region", ""), "type": "moveit_pose_goal"},
-            {"name": "detach_object", "object": task.get("object", {}).get("model", ""), "type": "moveit_detach"},
+        waypoints = list(task.get("waypoints") or case.get("task_regions", []))
+        if not waypoints:
+            waypoints = [task.get("pick_region", ""), task.get("place_region", "")]
+        actions = [
             {"name": "open_gripper", "controller": task.get("gripper", {}).get("controller", ""), "type": "gripper"},
         ]
+        pick_region = str(task.get("pick_region", ""))
+        place_region = str(task.get("place_region", ""))
+        for region in waypoints:
+            actions.append({
+                "name": f"move_to_{region}",
+                "region": region,
+                "type": "moveit_pose_goal",
+            })
+            if str(region) == pick_region:
+                actions.extend([
+                    {"name": "close_gripper", "controller": task.get("gripper", {}).get("controller", ""), "type": "gripper"},
+                    {"name": "attach_object", "object": task.get("object", {}).get("model", ""), "type": "moveit_attach"},
+                ])
+            if str(region) == place_region:
+                actions.extend([
+                    {"name": "detach_object", "object": task.get("object", {}).get("model", ""), "type": "moveit_detach"},
+                    {"name": "open_gripper", "controller": task.get("gripper", {}).get("controller", ""), "type": "gripper"},
+                ])
+        return actions
 
 
 class SensorCalibrationRunner(TaskRunner):

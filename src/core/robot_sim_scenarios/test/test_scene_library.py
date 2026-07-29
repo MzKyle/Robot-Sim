@@ -54,8 +54,8 @@ def test_tabletop_pick_place_loads_objects_and_regions():
     assert "place_target_area" in object_names
     assert scene.robot_mount_pose == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     assert scene.workspace.frame == "world"
-    assert scene.workspace.min_bounds == (0.25, -0.65, 0.72)
-    assert scene.workspace.max_bounds == (1.35, 0.65, 1.35)
+    assert scene.workspace.min_bounds == (0.20, -0.55, 0.30)
+    assert scene.workspace.max_bounds == (1.20, 0.55, 1.00)
     assert {
         "pick_spawn",
         "pick_approach",

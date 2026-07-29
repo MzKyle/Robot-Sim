@@ -80,6 +80,8 @@ def load_validation_case(
         "planning_time_sec": float(moveit.get("planning_time_sec", 8.0)),
         "velocity_scaling": float(moveit.get("velocity_scaling", 0.2)),
         "acceleration_scaling": float(moveit.get("acceleration_scaling", 0.2)),
+        "joint_branch_tolerance_rad": float(moveit.get("joint_branch_tolerance_rad", 0.0)),
+        "joint_waypoint_duration_sec": float(moveit.get("joint_waypoint_duration_sec", 3.0)),
         "execute": bool(moveit.get("execute", True)),
     }
 
@@ -173,6 +175,7 @@ def load_validation_case(
         "gripper": dict(task.get("gripper", {})),
         "conveyor": dict(task.get("conveyor", {})),
         "sort_targets": dict(task.get("sort_targets", {})),
+        "joint_waypoints": dict(task.get("joint_waypoints", {})),
     }
     case["expect"] = {
         **case["pass_criteria"],
@@ -240,6 +243,8 @@ def _task_regions(task_type: str, task: Mapping[str, Any]) -> list[str]:
             return [str(task["start_region"]), str(task["goal_region"])]
         return []
     if task_type == "pick_place":
+        if task.get("waypoints"):
+            return [str(name) for name in task.get("waypoints", [])]
         return [str(task["pick_region"]), str(task["place_region"])]
     if task_type == "sensor_calibration":
         return [str(name) for name in task.get("calibration_regions", [])]
@@ -255,11 +260,13 @@ def _normalized_task_regions(task_type: str, task: Mapping[str, Any]) -> dict[st
             "goal_region": waypoints[-1],
         }
     if task_type == "pick_place":
+        waypoints = [str(name) for name in task.get("waypoints", [])]
         return {
             "pick_region": str(task["pick_region"]),
             "place_region": str(task["place_region"]),
-            "start_region": str(task["pick_region"]),
-            "goal_region": str(task["place_region"]),
+            "waypoints": waypoints,
+            "start_region": waypoints[0] if waypoints else str(task["pick_region"]),
+            "goal_region": waypoints[-1] if waypoints else str(task["place_region"]),
         }
     if task_type == "sensor_calibration":
         regions = [str(name) for name in task.get("calibration_regions", [])]

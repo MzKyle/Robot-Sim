@@ -37,6 +37,7 @@ from robot_sim_bringup.sim_smoke_helper import (
     _task_event_summary,
     _validation_passed,
 )
+from robot_sim_bringup.task_runners import get_task_runner
 from robot_sim_bringup.validation_cases import load_validation_case
 
 
@@ -64,6 +65,37 @@ def test_robot_domain_loads_profile_and_case():
     assert profile["name"] == "panda"
     assert case["name"] == "empty_motion"
     assert case["task_type"] == "empty_motion"
+
+
+def test_panda_pick_place_uses_ordered_waypoints():
+    case = load_validation_case("panda_pick_place")
+
+    assert case["moveit"]["execute"] is True
+    assert case["task"]["pick_region"] == "pick_grasp"
+    assert case["task"]["place_region"] == "place_drop"
+    assert case["task_regions"] == [
+        "pick_pregrasp",
+        "pick_grasp",
+        "pick_lift",
+        "place_pregrasp",
+        "place_drop",
+        "place_retreat",
+    ]
+    assert len(case["task"]["joint_waypoints"]["pick_pregrasp"]) == 7
+    actions = get_task_runner("pick_place").business_actions(case)
+    assert [action["name"] for action in actions] == [
+        "open_gripper",
+        "move_to_pick_pregrasp",
+        "move_to_pick_grasp",
+        "close_gripper",
+        "attach_object",
+        "move_to_pick_lift",
+        "move_to_place_pregrasp",
+        "move_to_place_drop",
+        "detach_object",
+        "open_gripper",
+        "move_to_place_retreat",
+    ]
 
 
 def test_builtin_registry_resolves_robot_assets():
@@ -234,6 +266,36 @@ def test_plan_only_conveyor_skips_command_topic_validation():
     assert not any(event["status"] == "FAIL" for event in events)
 
 
+def test_pick_place_side_effects_follow_named_regions():
+    case = {
+        "task_type": "pick_place",
+        "moveit": {"execute": False},
+        "task_regions": [
+            "pick_pregrasp",
+            "pick_grasp",
+            "pick_lift",
+            "place_drop",
+            "place_retreat",
+        ],
+        "task": {
+            "pick_region": "pick_grasp",
+            "place_region": "place_drop",
+        },
+    }
+
+    events = []
+    for index, region in enumerate(case["task_regions"]):
+        events.extend(_task_after_phase(None, {}, case, index, region, 1.0))
+
+    assert [event["name"] for event in events] == [
+        "gripper_close",
+        "attach_object",
+        "detach_object",
+        "gripper_open",
+        "verify_object_pose",
+    ]
+
+
 def test_execute_fixture_task_marks_unavailable_detachable_joint_failed(monkeypatch):
     monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
     monkeypatch.setattr(smoke_helper, "topic_exists", lambda topic, timeout: False)
@@ -264,6 +326,7 @@ def test_detachable_joint_xacro_args_are_derived_from_case():
             "object": {
                 "model": "pick_red_cube",
                 "attach_link": "panda_link8",
+                "gazebo_attach_link": "panda_link7",
                 "child_link": "link",
             }
         },
@@ -272,7 +335,7 @@ def test_detachable_joint_xacro_args_are_derived_from_case():
     args = detachable_joint_xacro_args(case)
 
     assert args["enable_detachable_joint"] == "true"
-    assert args["detachable_parent_link"] == "panda_link8"
+    assert args["detachable_parent_link"] == "panda_link7"
     assert args["detachable_child_model"] == "pick_red_cube"
     assert args["detachable_attach_topic"] == "/robot_sim/panda_pick_place/pick_red_cube/grasp/attach"
     assert detachable_joint_topics(case)["detach"] == "/robot_sim/panda_pick_place/pick_red_cube/grasp/detach"

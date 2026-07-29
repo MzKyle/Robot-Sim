@@ -991,17 +991,46 @@ def _run_validation_case(args):
         task_events = _task_before_phases(node, context, case, args.timeout)
         for index, (region_name, target_pose) in enumerate(target_poses):
             task_events.extend(_task_before_phase(node, context, case, index, region_name, args.timeout))
-            phase_results.append(_execute_pose_goal(
-                node,
-                action_client,
-                context,
-                case,
-                target_pose,
-                args.timeout,
-                tf_buffer,
-                tcp_points,
-                f"{index + 1}_{region_name}",
-            ))
+            joint_waypoint = _joint_waypoint_for_region(case, region_name)
+            if joint_waypoint:
+                phase_result = _execute_joint_waypoint(
+                    node,
+                    context,
+                    case,
+                    region_name,
+                    joint_waypoint,
+                    target_pose,
+                    args.timeout,
+                    tf_buffer,
+                    tcp_points,
+                )
+            else:
+                phase_result = _execute_pose_goal(
+                    node,
+                    action_client,
+                    context,
+                    case,
+                    target_pose,
+                    args.timeout,
+                    tf_buffer,
+                    tcp_points,
+                    f"{index + 1}_{region_name}",
+                )
+            phase_results.append(phase_result)
+            if not phase_result.get("success"):
+                task_events.append(_task_event(
+                    "abort_after_move_failure",
+                    False,
+                    f"phase {index + 1} '{region_name}' move failed; skipped remaining task side effects",
+                    status="FAIL",
+                    data={
+                        "phase": index + 1,
+                        "region": region_name,
+                        "moveit_error_code": phase_result.get("moveit_error_code"),
+                        "status": phase_result.get("status"),
+                    },
+                ))
+                break
             task_events.extend(_task_after_phase(node, context, case, index, region_name, args.timeout))
         settled_controller_error = _settled_controller_error(node, controller_state)
 
@@ -1213,7 +1242,9 @@ def _execute_pose_goal(
     goal.request.max_acceleration_scaling_factor = case["moveit"]["acceleration_scaling"]
     goal.request.start_state.joint_state = joint_state
     goal.request.start_state.is_diff = True
-    goal.request.goal_constraints.append(_pose_constraints(case, target_pose, phase))
+    goal.request.goal_constraints.append(
+        _pose_constraints(case, target_pose, phase, joint_state, context["primary_joints"])
+    )
     workspace = context["profile"]["worlds"][context["layout"]["world"]].get("scene", {}).get("workspace")
     if workspace:
         goal.request.workspace_parameters.header.frame_id = workspace["frame"]
@@ -1277,8 +1308,86 @@ def _execute_pose_goal(
     }
 
 
-def _pose_constraints(case, target_pose, phase):
-    from moveit_msgs.msg import Constraints, OrientationConstraint, PositionConstraint
+def _execute_joint_waypoint(
+    node,
+    context,
+    case,
+    region_name,
+    joint_waypoint,
+    target_pose,
+    timeout,
+    tf_buffer,
+    tcp_points,
+):
+    from moveit_msgs.msg import MoveItErrorCodes
+
+    started = time.monotonic()
+    duration_sec = float(case["moveit"].get("joint_waypoint_duration_sec", 3.0) or 3.0)
+    try:
+        command_result = _send_joint_positions_open_loop(
+            node,
+            context,
+            context["primary_controller"],
+            joint_waypoint,
+            timeout,
+            duration_sec=duration_sec,
+            sample_fn=lambda: _sample_tcp_point(tf_buffer, case, tcp_points),
+        )
+        _sample_tcp_point(tf_buffer, case, tcp_points)
+        return {
+            "success": True,
+            "target_pose": list(target_pose),
+            "moveit_error_code": MoveItErrorCodes.SUCCESS,
+            "planning_time_sec": 0.0,
+            "execution_time_sec": time.monotonic() - started,
+            "status": "joint_waypoint",
+            "region": str(region_name),
+            "execution_mode": "joint_trajectory",
+            "controller_result_status": command_result.get("result_status"),
+            "controller_result_observed": command_result.get("result_observed"),
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "target_pose": list(target_pose),
+            "moveit_error_code": MoveItErrorCodes.CONTROL_FAILED,
+            "planning_time_sec": 0.0,
+            "execution_time_sec": time.monotonic() - started,
+            "status": "joint_waypoint_failed",
+            "region": str(region_name),
+            "execution_mode": "joint_trajectory",
+            "error": str(exc),
+        }
+
+
+def _sample_tcp_point(tf_buffer, case, tcp_points):
+    point = _lookup_tf_point(
+        tf_buffer,
+        case["moveit"]["frame"],
+        case["moveit"]["target_link"],
+    )
+    if point is not None:
+        tcp_points.append(point)
+    return point
+
+
+def _joint_waypoint_for_region(case, region_name):
+    task = case.get("task", {})
+    waypoints = task.get("joint_waypoints", {}) if isinstance(task, dict) else {}
+    if not isinstance(waypoints, dict):
+        return None
+    raw = waypoints.get(str(region_name))
+    if isinstance(raw, dict):
+        raw = raw.get("positions")
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        raise RuntimeError(f"joint_waypoints.{region_name} must be a list of joint positions")
+    return [float(value) for value in raw]
+
+
+def _pose_constraints(case, target_pose, phase, joint_state=None, joint_names=None):
+    from moveit_msgs.msg import Constraints, JointConstraint, OrientationConstraint, PositionConstraint
     from shape_msgs.msg import SolidPrimitive
 
     criteria = case["pass_criteria"]
@@ -1317,6 +1426,20 @@ def _pose_constraints(case, target_pose, phase):
     orientation.absolute_z_axis_tolerance = criteria["orientation_tolerance_rad"]
     orientation.weight = 0.5
     constraints.orientation_constraints.append(orientation)
+
+    joint_branch_tolerance = float(case["moveit"].get("joint_branch_tolerance_rad", 0.0) or 0.0)
+    if joint_branch_tolerance > 0.0 and joint_state is not None:
+        current_positions = dict(zip(joint_state.name, joint_state.position))
+        for joint_name in joint_names or joint_state.name:
+            if joint_name not in current_positions:
+                continue
+            joint_constraint = JointConstraint()
+            joint_constraint.joint_name = str(joint_name)
+            joint_constraint.position = float(current_positions[joint_name])
+            joint_constraint.tolerance_above = joint_branch_tolerance
+            joint_constraint.tolerance_below = joint_branch_tolerance
+            joint_constraint.weight = 0.2
+            constraints.joint_constraints.append(joint_constraint)
     return constraints
 
 
@@ -1458,7 +1581,7 @@ def _task_after_phase(node, context, case, index, region_name, timeout):
     task_type = case["task_type"]
     last_index = len(case.get("task_regions", [])) - 1
     events = []
-    if task_type == "pick_place" and index == 0:
+    if task_type == "pick_place" and _is_pick_place_pick_phase(case, index, region_name):
         if _is_plan_only_case(case):
             events.append(_task_skipped(
                 "gripper_close",
@@ -1467,7 +1590,7 @@ def _task_after_phase(node, context, case, index, region_name, timeout):
         else:
             events.append(_send_gripper(node, context, case, "close", timeout))
         events.append(_gazebo_attach_object(case, timeout))
-    if task_type == "pick_place" and index == last_index:
+    if task_type == "pick_place" and _is_pick_place_place_phase(case, index, region_name):
         events.append(_gazebo_detach_object(case, timeout, "detach_object"))
         if _is_plan_only_case(case):
             events.append(_task_skipped(
@@ -1515,7 +1638,7 @@ def _send_gripper(node, context, case, state, timeout):
     return _task_event(f"gripper_{state}", True, f"controller={controller}")
 
 
-def _send_joint_positions(node, context, controller_name, positions, timeout):
+def _send_joint_positions(node, context, controller_name, positions, timeout, duration_sec=1.0):
     import rclpy
     from action_msgs.msg import GoalStatus
     from builtin_interfaces.msg import Duration
@@ -1542,7 +1665,13 @@ def _send_joint_positions(node, context, controller_name, positions, timeout):
             goal.trajectory.joint_names = [str(joint) for joint in joints]
             point = JointTrajectoryPoint()
             point.positions = positions
-            point.time_from_start = Duration(sec=1)
+            duration_sec = max(0.1, float(duration_sec))
+            duration_whole = int(duration_sec)
+            duration_fraction = duration_sec - duration_whole
+            point.time_from_start = Duration(
+                sec=duration_whole,
+                nanosec=int(duration_fraction * 1_000_000_000),
+            )
             goal.trajectory.points.append(point)
             send_future = action_client.send_goal_async(goal)
             rclpy.spin_until_future_complete(node, send_future, timeout_sec=gripper_timeout)
@@ -1567,6 +1696,80 @@ def _send_joint_positions(node, context, controller_name, positions, timeout):
         action_client.destroy()
 
 
+def _send_joint_positions_open_loop(
+    node,
+    context,
+    controller_name,
+    positions,
+    timeout,
+    duration_sec=3.0,
+    sample_fn=None,
+):
+    import rclpy
+    from action_msgs.msg import GoalStatus
+    from builtin_interfaces.msg import Duration
+    from control_msgs.action import FollowJointTrajectory
+    from rclpy.action import ActionClient
+    from trajectory_msgs.msg import JointTrajectoryPoint
+
+    joints = _controller_parameters(context["profile"], controller_name).get("joints", [])
+    if not joints:
+        raise RuntimeError(f"controller '{controller_name}' does not define joints")
+    if len(joints) != len(positions):
+        raise RuntimeError(
+            f"controller '{controller_name}' expects {len(joints)} positions, got {len(positions)}"
+        )
+    action_name = _absolute_name(context["robot_namespace"], f"{controller_name}/follow_joint_trajectory")
+    action_client = ActionClient(node, FollowJointTrajectory, action_name)
+    command_timeout = min(float(timeout), 10.0)
+    duration_sec = max(0.1, float(duration_sec))
+    try:
+        if not action_client.wait_for_server(timeout_sec=command_timeout):
+            raise RuntimeError(f"Action server not available: {action_name}")
+
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = [str(joint) for joint in joints]
+        point = JointTrajectoryPoint()
+        point.positions = [float(position) for position in positions]
+        duration_whole = int(duration_sec)
+        duration_fraction = duration_sec - duration_whole
+        point.time_from_start = Duration(
+            sec=duration_whole,
+            nanosec=int(duration_fraction * 1_000_000_000),
+        )
+        goal.trajectory.points.append(point)
+
+        send_future = action_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(node, send_future, timeout_sec=command_timeout)
+        goal_handle = send_future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            raise RuntimeError(f"{controller_name} trajectory goal was rejected")
+
+        result_future = goal_handle.get_result_async()
+        result_observed = False
+        result_status = None
+        deadline = time.monotonic() + duration_sec + min(2.0, command_timeout)
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if sample_fn is not None:
+                sample_fn()
+            if result_future.done():
+                result_observed = True
+                result = result_future.result()
+                if result is None:
+                    break
+                result_status = int(result.status)
+                if result.status != GoalStatus.STATUS_SUCCEEDED:
+                    raise RuntimeError(f"{controller_name} trajectory failed with status {result.status}")
+                break
+        return {
+            "result_observed": result_observed,
+            "result_status": result_status,
+        }
+    finally:
+        action_client.destroy()
+
+
 def _publish_float64(node, topic, value, timeout, name):
     import rclpy
     from std_msgs.msg import Float64
@@ -1583,6 +1786,20 @@ def _publish_float64(node, topic, value, timeout, name):
         return _task_event(name, True, f"{topic}={value}")
     except Exception as exc:
         return _task_event(name, False, str(exc))
+
+
+def _is_pick_place_pick_phase(case, index, region_name):
+    pick_region = str(case.get("task", {}).get("pick_region", ""))
+    if pick_region:
+        return str(region_name) == pick_region
+    return int(index) == 0
+
+
+def _is_pick_place_place_phase(case, index, region_name):
+    place_region = str(case.get("task", {}).get("place_region", ""))
+    if place_region:
+        return str(region_name) == place_region
+    return int(index) == len(case.get("task_regions", [])) - 1
 
 
 def _gazebo_attach_object(case, timeout, name="attach_object"):

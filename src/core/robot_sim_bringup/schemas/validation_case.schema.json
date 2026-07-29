@@ -99,6 +99,28 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
+        "joint_waypoints": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": { "type": "number" }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["positions"],
+                "properties": {
+                  "positions": {
+                    "type": "array",
+                    "items": { "type": "number" }
+                  }
+                }
+              }
+            ]
+          }
+        },
         "pick_region": { "type": "string", "minLength": 1 },
         "place_region": { "type": "string", "minLength": 1 },
         "calibration_regions": {
@@ -139,6 +161,8 @@
             "planning_time_sec": { "type": "number" },
             "velocity_scaling": { "type": "number" },
             "acceleration_scaling": { "type": "number" },
+            "joint_branch_tolerance_rad": { "type": "number" },
+            "joint_waypoint_duration_sec": { "type": "number" },
             "execute": { "type": "boolean" }
           }
         }
