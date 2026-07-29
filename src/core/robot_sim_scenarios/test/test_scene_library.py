@@ -48,6 +48,7 @@ def test_tabletop_pick_place_loads_objects_and_regions():
     scene = load_scene("tabletop_pick_place")
 
     object_names = {scene_object.name for scene_object in scene.objects}
+    assert "robot_floor_mount" in object_names
     assert "work_table" in object_names
     assert "pick_red_cube" in object_names
     assert "pick_green_cylinder" in object_names
@@ -58,7 +59,7 @@ def test_tabletop_pick_place_loads_objects_and_regions():
     assert scene.robot_mount_pose == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     assert scene.workspace.frame == "world"
     assert scene.workspace.min_bounds == (0.20, -0.55, 0.30)
-    assert scene.workspace.max_bounds == (1.20, 0.55, 1.00)
+    assert scene.workspace.max_bounds == (1.35, 0.55, 1.00)
     assert {
         "pick_spawn",
         "pick_approach",
@@ -97,6 +98,7 @@ def test_build_world_creates_parseable_sdf(tmp_path):
 
     model_names = {model.attrib["name"] for model in world.findall("model")}
     assert "ground_plane" in model_names
+    assert "robot_floor_mount" in model_names
     assert "work_table" in model_names
     assert "pick_red_cube" in model_names
     assert "place_target_area" in model_names
@@ -134,8 +136,15 @@ def test_tabletop_pick_place_has_polished_visual_layers(tmp_path):
     assert table is not None
     table_collision = table.find(".//collision[@name='tabletop_lowpoly_collision']/geometry/box/size")
     table_visual = table.find(".//visual[@name='graphite_tabletop_visual']/geometry/box/size")
-    assert table_collision.text == "1.6 1.2 0.08"
-    assert table_visual.text == "1.62 1.22 0.076"
+    assert table.findtext("pose") == "1.18 0.0 0.36 0.0 0.0 0.0"
+    assert table_collision.text == "1.3 1.2 0.08"
+    assert table_visual.text == "1.32 1.22 0.076"
+
+    mount = world.find("./model[@name='robot_floor_mount']")
+    assert mount is not None
+    assert mount.findtext("pose") == "0.2 0.0 0.0 0.0 0.0 0.0"
+    assert mount.find(".//visual[@name='circular_base_plate']/geometry/cylinder/radius").text == "0.22"
+    assert mount.find(".//visual[@name='pedestal_column']/geometry/cylinder/length").text == "0.125"
 
     cube = world.find("./model[@name='pick_red_cube']")
     assert cube.find(".//collision/geometry/box/size").text == "0.1 0.1 0.1"
