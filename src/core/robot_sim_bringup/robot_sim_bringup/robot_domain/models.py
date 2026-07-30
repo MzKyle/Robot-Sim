@@ -266,25 +266,44 @@ class TaskEvent:
     ok: bool | None = None
     detail: str = ""
     message: str = ""
+    time: float | None = None
     timestamp: str = ""
     data: Mapping[str, Any] = field(default_factory=dict)
     error: str = ""
+    skipped: bool = False
     extensions: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "TaskEvent":
         raw_status = value.get("status")
         status = Outcome(str(raw_status).upper()) if raw_status else None
-        known = {"name", "status", "ok", "detail", "message", "timestamp", "data", "error"}
+        known = {
+            "name",
+            "status",
+            "ok",
+            "detail",
+            "message",
+            "time",
+            "timestamp",
+            "data",
+            "error",
+            "skipped",
+        }
         return cls(
             name=str(value.get("name", "")),
             status=status,
             ok=bool(value["ok"]) if "ok" in value else None,
             detail=str(value.get("detail", "")),
             message=str(value.get("message", "")),
+            time=(
+                float(value["time"])
+                if isinstance(value.get("time"), (int, float))
+                else None
+            ),
             timestamp=str(value.get("timestamp", "")),
             data=_mapping(value.get("data")),
             error=str(value.get("error", "")),
+            skipped=bool(value.get("skipped", False)),
             extensions=_mapping({key: item for key, item in value.items() if key not in known}),
         )
 
@@ -304,12 +323,16 @@ class TaskEvent:
             result["detail"] = self.detail
         if self.message:
             result["message"] = self.message
+        if self.time is not None:
+            result["time"] = self.time
         if self.timestamp:
             result["timestamp"] = self.timestamp
         if self.data:
             result["data"] = _thaw(self.data)
         if self.error:
             result["error"] = self.error
+        if self.skipped:
+            result["skipped"] = True
         result.update(_thaw(self.extensions))
         return result
 
