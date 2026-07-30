@@ -2,8 +2,9 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `robot_sim_bringup.common` | registry、schema 校验和配置迁移 |
-| `robot_sim_bringup.robot_domain` | `schema: 3` 机器人仿真 launch、profile、case、lint 和 smoke helper |
+| `robot_sim_config` | 跨包 canonical schema validation，不拥有业务 schema 文件 |
+| `robot_sim_bringup.common` | registry、schema 兼容 wrapper 和配置迁移 |
+| `robot_sim_bringup.robot_domain` | `schema: 3` typed model、验收 pipeline、Gazebo 对象交互、报告、launch、profile、case 和 runtime checks |
 | `robot_sim_bringup.legacy_integrations` | 焊接/FANUC 旧外部模块兼容 adapter 和 runner |
 | `robot_sim_bringup.scaffold` | 外部机器人模板生成 |
 | `robot_sim_description` | 机器人 xacro、mesh、传感器挂载和 ros2_control 标签 |

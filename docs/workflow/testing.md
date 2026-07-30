@@ -9,7 +9,7 @@ source /opt/ros/humble/setup.bash
 export GZ_VERSION=harmonic
 source install/setup.bash
 
-colcon test --packages-select robot_sim_bringup robot_sim_scenarios
+colcon test --packages-select robot_sim_config robot_sim_bringup robot_sim_scenarios
 colcon test-result --verbose
 
 ros2 run robot_sim_bringup profile_lint --profile panda --mode full --require-moveit --require-receivers
@@ -21,7 +21,7 @@ ros2 run robot_sim_bringup run_case --case empty_motion --mode mock --no-rosbag 
 ## 单元测试
 
 ```bash
-colcon test --packages-select robot_sim_bringup robot_sim_scenarios
+colcon test --packages-select robot_sim_config robot_sim_bringup robot_sim_scenarios
 colcon test-result --verbose
 ```
 
@@ -30,6 +30,12 @@ colcon test-result --verbose
 - 内置 v3 `sim_profile` 和 `validation_case` schema 校验，包括 robot arm 与 welding legacy case。
 - `robot_sim_scenarios` 的 scene/world preset schema、scene 参数、variant、generator 和 world 构建。
 - v3 profile/case 加载，以及 registry 对内置 robot arm 和 welding 资产的解析。
+- typed profile/case 与旧 loader 字典 round-trip，以及 canonical validator 的
+  jsonschema/fallback 一致性。
+- `GazeboObjectInteraction` production/in-memory adapter interface 的状态时序、重试和
+  稳定 pose 规则。
+- `ValidationPipeline` 成功/失败/清理生命周期、typed 结果和最终产物。
+- `ReportModel` 的 Markdown/HTML 共用视图，以及 `sim_smoke_helper` 13 个 CLI contract。
 - `schema: 4` case 被 `robot_sim_bringup run_case` 拒绝，并提示迁移到 `robot_validation`。
 - `scaffold_robot` 生成的外部机器人 package 文件通过 v3 schema 校验，且不再生成 v4 目录。
 - v2 -> v3 `migrate_config`，以及 v2 配置加载时的迁移提示。
