@@ -99,6 +99,28 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
+        "joint_waypoints": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": { "type": "number" }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["positions"],
+                "properties": {
+                  "positions": {
+                    "type": "array",
+                    "items": { "type": "number" }
+                  }
+                }
+              }
+            ]
+          }
+        },
         "pick_region": { "type": "string", "minLength": 1 },
         "place_region": { "type": "string", "minLength": 1 },
         "calibration_regions": {
@@ -139,6 +161,8 @@
             "planning_time_sec": { "type": "number" },
             "velocity_scaling": { "type": "number" },
             "acceleration_scaling": { "type": "number" },
+            "joint_branch_tolerance_rad": { "type": "number" },
+            "joint_waypoint_duration_sec": { "type": "number" },
             "execute": { "type": "boolean" }
           }
         }
@@ -177,6 +201,7 @@
         "position_tolerance_m": { "type": "number" },
         "orientation_tolerance_rad": { "type": "number" },
         "max_goal_position_error_m": { "type": "number" },
+        "max_object_position_error_m": { "type": "number" },
         "min_tcp_clearance_m": { "type": "number" },
         "max_controller_error_rad": { "type": "number" },
         "required_sensor_min_hz": { "type": "number" },
@@ -359,6 +384,19 @@
         "reports": {
           "type": "array",
           "items": { "enum": ["md", "html"] }
+        },
+        "media": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "source_topic", "screenshot", "video", "fps", "required"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "source_topic": { "type": "string", "minLength": 1 },
+            "screenshot": { "type": "boolean" },
+            "video": { "type": "boolean" },
+            "fps": { "type": "number" },
+            "required": { "type": "boolean" }
+          }
         }
       }
     }

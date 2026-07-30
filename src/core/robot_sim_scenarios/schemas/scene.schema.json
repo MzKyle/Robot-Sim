@@ -69,8 +69,8 @@
           "region": { "type": "string", "minLength": 1 },
           "z": {},
           "size": {},
-          "geometry": { "type": "object" },
-          "material": { "type": "object" },
+          "geometry": { "$ref": "#/$defs/geometry" },
+          "material": { "$ref": "#/$defs/material" },
           "tags": {
             "type": "array",
             "items": { "type": "string" }
@@ -88,7 +88,22 @@
     },
     "ground": {
       "type": "object",
-      "required": ["name", "static", "collision", "visual_only", "pose", "geometry", "material"]
+      "required": ["name", "static", "collision", "visual_only", "pose", "geometry", "material"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "static": { "type": "boolean" },
+        "collision": { "type": "boolean" },
+        "visual_only": { "type": "boolean" },
+        "pose": { "$ref": "#/$defs/pose6" },
+        "geometry": { "$ref": "#/$defs/geometry" },
+        "visual_geometry": { "$ref": "#/$defs/geometry" },
+        "collision_geometry": { "$ref": "#/$defs/geometry" },
+        "material": { "$ref": "#/$defs/material" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
     },
     "lights": {
       "type": "array",
@@ -120,6 +135,16 @@
           "name": { "type": "string", "minLength": 1 },
           "type": { "type": "string", "minLength": 1 },
           "pose": { "$ref": "#/$defs/pose6" },
+          "static": { "type": "boolean" },
+          "collision": { "type": "boolean" },
+          "visual_only": { "type": "boolean" },
+          "link_name": { "type": "string", "minLength": 1 },
+          "geometry": { "$ref": "#/$defs/geometry" },
+          "visual_geometry": { "$ref": "#/$defs/geometry" },
+          "collision_geometry": { "$ref": "#/$defs/geometry" },
+          "material": { "$ref": "#/$defs/material" },
+          "uri": { "type": "string", "minLength": 1 },
+          "optional": { "type": "boolean" },
           "tags": {
             "type": "array",
             "items": { "type": "string" }
@@ -176,6 +201,88 @@
         "min": { "$ref": "#/$defs/vector3" },
         "max": { "$ref": "#/$defs/vector3" }
       }
+    },
+    "geometry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "size"],
+          "properties": {
+            "type": { "const": "box" },
+            "size": { "$ref": "#/$defs/vector3" }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "radius", "length"],
+          "properties": {
+            "type": { "const": "cylinder" },
+            "radius": { "$ref": "#/$defs/number_or_parameter" },
+            "length": { "$ref": "#/$defs/number_or_parameter" }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "normal", "size"],
+          "properties": {
+            "type": { "const": "plane" },
+            "normal": { "$ref": "#/$defs/vector3" },
+            "size": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/number_or_parameter" }
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "uri"],
+          "properties": {
+            "type": { "const": "mesh" },
+            "uri": { "type": "string", "minLength": 1 },
+            "scale": { "$ref": "#/$defs/vector3" }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "material": {
+      "type": "object",
+      "required": ["ambient", "diffuse"],
+      "properties": {
+        "ambient": { "$ref": "#/$defs/color4" },
+        "diffuse": { "$ref": "#/$defs/color4" },
+        "specular": { "$ref": "#/$defs/color4" },
+        "emissive": { "$ref": "#/$defs/color4" },
+        "pbr": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "number" },
+                { "type": "boolean" },
+                {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/number_or_parameter" }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "color4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "$ref": "#/$defs/number_or_parameter" }
     }
   }
 }

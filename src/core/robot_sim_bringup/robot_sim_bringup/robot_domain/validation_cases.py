@@ -80,6 +80,8 @@ def load_validation_case(
         "planning_time_sec": float(moveit.get("planning_time_sec", 8.0)),
         "velocity_scaling": float(moveit.get("velocity_scaling", 0.2)),
         "acceleration_scaling": float(moveit.get("acceleration_scaling", 0.2)),
+        "joint_branch_tolerance_rad": float(moveit.get("joint_branch_tolerance_rad", 0.0)),
+        "joint_waypoint_duration_sec": float(moveit.get("joint_waypoint_duration_sec", 3.0)),
         "execute": bool(moveit.get("execute", True)),
     }
 
@@ -87,6 +89,7 @@ def load_validation_case(
     expect = _required_mapping(raw, "expect", path)
     artifacts = _required_mapping(raw, "artifacts", path)
     rosbag = _required_mapping(artifacts, "rosbag", path)
+    max_object_position_error = expect.get("max_object_position_error_m")
 
     case = {
         "name": name,
@@ -122,6 +125,11 @@ def load_validation_case(
             "max_goal_position_error_m": float(
                 expect.get("max_goal_position_error_m", 0.20)
             ),
+            "max_object_position_error_m": (
+                float(max_object_position_error)
+                if max_object_position_error is not None
+                else None
+            ),
             "min_tcp_clearance_m": float(expect.get("min_tcp_clearance_m", 0.02)),
             "max_controller_error_rad": float(
                 expect.get("max_controller_error_rad", 0.50)
@@ -149,6 +157,7 @@ def load_validation_case(
                 "compression": bool(rosbag.get("compression", False)),
                 "extra_topics": [str(topic) for topic in rosbag.get("extra_topics", [])],
             },
+            "media": _normalize_media_artifacts(artifacts.get("media", {})),
             "reports": [str(report) for report in artifacts.get("reports", ["md", "html"])],
         },
         "module": dict(raw.get("module", {})),
@@ -173,6 +182,7 @@ def load_validation_case(
         "gripper": dict(task.get("gripper", {})),
         "conveyor": dict(task.get("conveyor", {})),
         "sort_targets": dict(task.get("sort_targets", {})),
+        "joint_waypoints": dict(task.get("joint_waypoints", {})),
     }
     case["expect"] = {
         **case["pass_criteria"],
@@ -180,6 +190,18 @@ def load_validation_case(
         "module": dict(expect.get("module", {})),
     }
     return case
+
+
+def _normalize_media_artifacts(raw: Any) -> dict[str, Any]:
+    media = raw if isinstance(raw, Mapping) else {}
+    return {
+        "enabled": bool(media.get("enabled", False)),
+        "source_topic": str(media.get("source_topic", "")),
+        "screenshot": bool(media.get("screenshot", True)),
+        "video": bool(media.get("video", True)),
+        "fps": float(media.get("fps", 10.0)),
+        "required": bool(media.get("required", False)),
+    }
 
 
 def resolve_validation_case_path(name_or_path: str | Path, case_package: str = "") -> Path:
@@ -240,6 +262,8 @@ def _task_regions(task_type: str, task: Mapping[str, Any]) -> list[str]:
             return [str(task["start_region"]), str(task["goal_region"])]
         return []
     if task_type == "pick_place":
+        if task.get("waypoints"):
+            return [str(name) for name in task.get("waypoints", [])]
         return [str(task["pick_region"]), str(task["place_region"])]
     if task_type == "sensor_calibration":
         return [str(name) for name in task.get("calibration_regions", [])]
@@ -255,11 +279,13 @@ def _normalized_task_regions(task_type: str, task: Mapping[str, Any]) -> dict[st
             "goal_region": waypoints[-1],
         }
     if task_type == "pick_place":
+        waypoints = [str(name) for name in task.get("waypoints", [])]
         return {
             "pick_region": str(task["pick_region"]),
             "place_region": str(task["place_region"]),
-            "start_region": str(task["pick_region"]),
-            "goal_region": str(task["place_region"]),
+            "waypoints": waypoints,
+            "start_region": waypoints[0] if waypoints else str(task["pick_region"]),
+            "goal_region": waypoints[-1] if waypoints else str(task["place_region"]),
         }
     if task_type == "sensor_calibration":
         regions = [str(name) for name in task.get("calibration_regions", [])]
@@ -329,7 +355,7 @@ def collision_primitives_from_scene(
                 link_pose = _pose_value(link.get("pose"), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                 base_pose = compose_pose(model_pose, link_pose)
                 if (
-                    "geometry" in link
+                    _has_collision_geometry(link)
                     and bool(link.get("collision", False))
                     and not bool(link.get("visual_only", False))
                 ):
@@ -340,7 +366,7 @@ def collision_primitives_from_scene(
                         "collision",
                         tags,
                         base_pose,
-                        link["geometry"],
+                        _collision_geometry(link),
                     )
                 for collision in link.get("collisions", []):
                     collision_pose = _pose_value(
@@ -366,7 +392,7 @@ def collision_primitives_from_scene(
                 "collision",
                 tags,
                 model_pose,
-                raw["geometry"],
+                _collision_geometry(raw),
             )
 
     return primitives
@@ -536,6 +562,16 @@ def _normalized_geometry(geometry):
             "length": float(geometry["length"]),
         }
     raise RuntimeError(f"Unsupported validation collision geometry: {geometry_type}")
+
+
+def _collision_geometry(raw):
+    if "collision_geometry" in raw:
+        return raw["collision_geometry"]
+    return raw["geometry"]
+
+
+def _has_collision_geometry(raw):
+    return "collision_geometry" in raw or "geometry" in raw
 
 
 def _pose_value(value, default):

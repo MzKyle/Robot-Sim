@@ -145,7 +145,7 @@ def _normalize_object(raw: Any, field_name: str, path: Path) -> SceneObject:
         name=_required_string(raw, "name", path, field_name),
         object_type=_required_string(raw, "type", path, field_name),
         pose=pose_from_sequence(_required_list(raw, "pose", path, field_name), f"{field_name}.pose"),
-        geometry=raw.get("geometry", {}),
+        geometry=raw.get("collision_geometry", raw.get("geometry", raw.get("visual_geometry", {}))),
         tags=tuple(str(tag) for tag in tags),
         raw=raw,
     )
@@ -206,8 +206,7 @@ def _validate_renderable(raw: Mapping[str, Any], field_name: str, path: Path) ->
     _required_bool(raw, "collision", path, field_name)
     _required_bool(raw, "visual_only", path, field_name)
     pose_from_sequence(_required_list(raw, "pose", path, field_name), f"{field_name}.pose")
-    geometry = _required_mapping(raw, "geometry", path, field_name)
-    _validate_geometry(geometry, f"{field_name}.geometry", path)
+    _validate_renderable_geometries(raw, field_name, path)
     _validate_material(_required_mapping(raw, "material", path, field_name), f"{field_name}.material", path)
     if not bool(raw["static"]) and "inertial" not in raw:
         raise RuntimeError(f"{field_name}.inertial is required for non-static objects: {path}")
@@ -260,11 +259,11 @@ def _validate_link(raw: Any, field_name: str, path: Path) -> None:
     if "kinematic" in raw:
         _required_bool(raw, "kinematic", path, field_name)
 
-    has_simple_shape = "geometry" in raw
+    has_simple_shape = any(key in raw for key in ("geometry", "visual_geometry", "collision_geometry"))
     if has_simple_shape:
         _required_bool(raw, "collision", path, field_name)
         _required_bool(raw, "visual_only", path, field_name)
-        _validate_geometry(_required_mapping(raw, "geometry", path, field_name), f"{field_name}.geometry", path)
+        _validate_renderable_geometries(raw, field_name, path)
         _validate_material(_required_mapping(raw, "material", path, field_name), f"{field_name}.material", path)
 
     collisions = _required_list(raw, "collisions", path, field_name) if "collisions" in raw else []
@@ -336,9 +335,13 @@ def _validate_geometry(raw: Mapping[str, Any], field_name: str, path: Path) -> N
     elif geometry_type == "plane":
         _float_list(_required_list(raw, "size", path, field_name), f"{field_name}.size", 2)
         vector3_from_sequence(_required_list(raw, "normal", path, field_name), f"{field_name}.normal")
+    elif geometry_type == "mesh":
+        _required_string(raw, "uri", path, field_name)
+        if "scale" in raw:
+            vector3_from_sequence(_required_list(raw, "scale", path, field_name), f"{field_name}.scale")
     else:
         raise RuntimeError(
-            f"{field_name}.type must be one of box, cylinder, plane; got '{geometry_type}': {path}"
+            f"{field_name}.type must be one of box, cylinder, plane, mesh; got '{geometry_type}': {path}"
         )
 
 
@@ -347,6 +350,64 @@ def _validate_material(raw: Mapping[str, Any], field_name: str, path: Path) -> N
         _float_list(_required_list(raw, key, path, field_name), f"{field_name}.{key}", 4)
     if "specular" in raw:
         _float_list(_required_list(raw, "specular", path, field_name), f"{field_name}.specular", 4)
+    if "emissive" in raw:
+        _float_list(_required_list(raw, "emissive", path, field_name), f"{field_name}.emissive", 4)
+    if "pbr" in raw:
+        _validate_pbr(_required_mapping(raw, "pbr", path, field_name), f"{field_name}.pbr", path)
+
+
+def _validate_renderable_geometries(raw: Mapping[str, Any], field_name: str, path: Path) -> None:
+    base_geometry = raw.get("geometry")
+    visual_geometry = raw.get("visual_geometry", base_geometry)
+    collision_geometry = raw.get("collision_geometry", base_geometry)
+
+    if not isinstance(visual_geometry, dict):
+        raise RuntimeError(
+            f"{field_name}.geometry or {field_name}.visual_geometry must be a mapping: {path}"
+        )
+    _validate_geometry(visual_geometry, _geometry_field_name(raw, field_name, "visual_geometry"), path)
+
+    if collision_geometry is not None:
+        if not isinstance(collision_geometry, dict):
+            raise RuntimeError(
+                f"{field_name}.collision_geometry must be a mapping: {path}"
+            )
+        _validate_geometry(collision_geometry, _geometry_field_name(raw, field_name, "collision_geometry"), path)
+
+    if bool(raw.get("collision", False)) and not bool(raw.get("visual_only", False)) and collision_geometry is None:
+        raise RuntimeError(
+            f"{field_name}.geometry or {field_name}.collision_geometry is required when collision is enabled: {path}"
+        )
+
+
+def _geometry_field_name(raw: Mapping[str, Any], field_name: str, preferred_key: str) -> str:
+    if preferred_key in raw:
+        return f"{field_name}.{preferred_key}"
+    return f"{field_name}.geometry"
+
+
+def _validate_pbr(raw: Mapping[str, Any], field_name: str, path: Path) -> None:
+    if not raw:
+        raise RuntimeError(f"{field_name} must not be empty: {path}")
+    for workflow_name, workflow in raw.items():
+        if not isinstance(workflow_name, str) or not workflow_name:
+            raise RuntimeError(f"{field_name} workflow names must be non-empty strings: {path}")
+        if not isinstance(workflow, dict):
+            raise RuntimeError(f"{field_name}.{workflow_name} must be a mapping: {path}")
+        for key, value in workflow.items():
+            child_field = f"{field_name}.{workflow_name}.{key}"
+            if key.endswith("_map") or key in ("environment_map",):
+                if not isinstance(value, str) or not value:
+                    raise RuntimeError(f"{child_field} must be a non-empty string: {path}")
+            elif key in ("metalness", "roughness", "glossiness"):
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    raise RuntimeError(f"{child_field} must be numeric: {path}")
+            elif isinstance(value, list):
+                _float_list(value, child_field, len(value))
+            elif isinstance(value, (str, int, float, bool)):
+                continue
+            else:
+                raise RuntimeError(f"{child_field} must be scalar or numeric list: {path}")
 
 
 def _validate_inertial(raw: Mapping[str, Any], field_name: str, path: Path) -> None:

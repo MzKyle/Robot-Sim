@@ -14,6 +14,7 @@ import time
 import yaml
 
 from robot_sim_bringup.common.registry import resolve_profile_path, resolve_validation_case_path
+from robot_sim_bringup.robot_domain.gazebo_actions import detachable_joint_xacro_args
 from robot_sim_bringup.robot_domain.task_runners import get_task_runner
 from robot_sim_bringup.robot_domain.validation_cases import load_validation_case
 
@@ -137,12 +138,13 @@ def run_case(args, runner):
     }
     sim_process = None
     bag_process = None
+    media_process = None
     exit_code = FAILURE
 
     try:
         _write_json(run_dir / "manifest.json", manifest)
         try:
-            _preflight(effective["mode"])
+            _preflight(effective["mode"], case)
             _record_manual_step(metrics, "preflight", True, "required commands available", None)
         except Exception as exc:
             _record_manual_step(metrics, "preflight", False, str(exc), None)
@@ -177,12 +179,38 @@ def run_case(args, runner):
             _record_manual_step(metrics, "gazebo_spawn", True, "mock mode: skipped", None)
 
         step_timeout = effective["timeout"] + 15.0
+        if _requires_detachable_joint_state(case):
+            _run_step(
+                metrics,
+                runner,
+                "detachable_joint_prepare",
+                helper + [
+                    "prepare-detachable-joint",
+                    "--validation-case",
+                    str(effective["case_file"]),
+                    "--timeout",
+                    str(effective["timeout"]),
+                ],
+                logs_dir / "detachable_joint_prepare.log",
+                timeout=step_timeout,
+            )
         _run_step(metrics, runner, "joint_states", helper + ["wait-joint-state", *common_args, "--timeout", str(effective["timeout"])], logs_dir / "joint_states.log", timeout=step_timeout)
         _run_step(metrics, runner, "controllers_active", helper + ["wait-controllers", *common_args, "--timeout", str(effective["timeout"])], logs_dir / "controllers_active.log", timeout=step_timeout)
         _run_step(metrics, runner, "trajectory_action", helper + ["send-trajectory", *common_args, "--timeout", str(effective["timeout"])], logs_dir / "trajectory_action.log", timeout=step_timeout)
         _run_step(metrics, runner, "sensor_hz", helper + ["check-sensors", *common_args], logs_dir / "sensor_hz.log", timeout=step_timeout)
         _run_step(metrics, runner, "tf_tree", helper + ["check-tf", *common_args, "--urdf", str(urdf_path)], logs_dir / "tf_tree.log", timeout=step_timeout)
         _run_step(metrics, runner, "moveit_plan_execute", helper + ["moveit", *common_args, "--timeout", str(effective["timeout"])], logs_dir / "moveit.log", timeout=step_timeout)
+
+        if _media_enabled(case):
+            media_process = _start_media_capture(
+                runner,
+                case,
+                run_dir,
+                logs_dir / "media_capture.log",
+            )
+            _record_manual_step(metrics, "media_record_start", True, "media capture process started", logs_dir / "media_capture.log")
+        else:
+            _record_manual_step(metrics, "media_record", True, "media disabled", None)
 
         validation_metrics_path = run_dir / "validation_metrics.json"
         task_runner = get_task_runner(case["task_type"])
@@ -214,6 +242,21 @@ def run_case(args, runner):
             metrics.update(_validation_metrics_summary(validation_metrics))
             metrics["validation"] = validation_metrics
 
+        if media_process is not None:
+            time.sleep(0.5)
+            media_metadata = _stop_media_capture(media_process, case, run_dir)
+            media_process = None
+            metrics["media"] = media_metadata
+            _record_media_artifacts(metrics, media_metadata)
+            _record_manual_step(
+                metrics,
+                "media_record_stop",
+                bool(media_metadata.get("ok")),
+                _media_step_message(media_metadata),
+                logs_dir / "media_capture.log",
+            )
+            _assert_required_media(case, media_metadata)
+
         if case["artifacts"]["rosbag"]["enabled"] and not args.no_rosbag:
             bag_process = _record_rosbag(
                 runner,
@@ -239,6 +282,18 @@ def run_case(args, runner):
         print(f"ERROR: {exc}", file=sys.stderr)
         return FAILURE
     finally:
+        if media_process is not None:
+            time.sleep(0.5)
+            media_metadata = _stop_media_capture(media_process, case, run_dir)
+            metrics["media"] = media_metadata
+            _record_media_artifacts(metrics, media_metadata)
+            _record_manual_step(
+                metrics,
+                "media_record_stop",
+                bool(media_metadata.get("ok")),
+                _media_step_message(media_metadata),
+                logs_dir / "media_capture.log",
+            )
         if bag_process is not None:
             _terminate_process(bag_process, signal.SIGINT)
         if sim_process is not None and not args.keep_sim:
@@ -247,6 +302,7 @@ def run_case(args, runner):
         manifest["finished_at"] = _utc_now()
         manifest["passed"] = metrics.get("passed", False)
         manifest["exit_code"] = exit_code
+        _write_events(run_dir, manifest, metrics)
         manifest["artifacts"] = _artifact_manifest(run_dir)
         _write_json(run_dir / "metrics.json", metrics)
         _write_json(run_dir / "manifest.json", manifest)
@@ -340,10 +396,49 @@ def _write_effective_profile(case, effective, run_dir):
     raw["worlds"][world_name] = {
         "scene": _scene_spec_for_yaml(case["scene_spec"]),
     }
+    _configure_detachable_joint_xacro(raw, case)
+    _configure_media_bridge(raw, case)
     path = run_dir / "effective_profile.yaml"
     with path.open("w", encoding="utf-8") as handle:
         yaml.safe_dump(raw, handle, sort_keys=False)
     return path
+
+
+def _configure_detachable_joint_xacro(profile_raw, case):
+    if str(profile_raw.get("metadata", {}).get("robot_name", "")).lower() != "panda":
+        return
+    args = detachable_joint_xacro_args(case)
+    if not args:
+        return
+    profile_raw.setdefault("robot", {}).setdefault("xacro_args", {}).update(args)
+
+
+def _configure_media_bridge(profile_raw, case):
+    media = case.get("artifacts", {}).get("media", {})
+    if not media.get("enabled"):
+        return
+    topic = str(media.get("source_topic", "")).strip()
+    if not topic:
+        return
+    if not topic.startswith("/"):
+        topic = "/" + topic
+    bridge_name = "validation_media"
+    bridges = profile_raw.setdefault("bridges", [])
+    if bridge_name not in bridges:
+        bridges.append(bridge_name)
+    profile_raw.setdefault("bridge_groups", {})[bridge_name] = {
+        "node_name": "validation_media_bridge",
+        "namespace": "",
+        "topics": [
+            {
+                "ros_topic_name": topic,
+                "gz_topic_name": topic,
+                "ros_type_name": "sensor_msgs/msg/Image",
+                "gz_type_name": "gz.msgs.Image",
+                "direction": "GZ_TO_ROS",
+            }
+        ],
+    }
 
 
 def _scene_spec_for_yaml(scene_spec):
@@ -385,7 +480,7 @@ def _lint_args(effective):
     return args
 
 
-def _preflight(mode):
+def _preflight(mode, case=None):
     missing = [
         command
         for command in ("ros2", "xacro", "check_urdf")
@@ -393,6 +488,8 @@ def _preflight(mode):
     ]
     if mode != "mock" and shutil.which("gz") is None:
         missing.append("gz")
+    if case is not None and _media_enabled(case) and shutil.which("ffmpeg") is None:
+        missing.append("ffmpeg")
     if missing:
         raise RuntimeError("Missing required commands: " + ", ".join(missing))
 
@@ -584,6 +681,124 @@ def _record_rosbag(runner, case, effective, rosbag_dir, log_path, duration_sec):
     return process
 
 
+def _media_enabled(case):
+    return bool(case.get("artifacts", {}).get("media", {}).get("enabled", False))
+
+
+def _requires_detachable_joint_state(case):
+    task = case.get("task", {})
+    obj = task.get("object", {}) if isinstance(task, dict) else {}
+    if not isinstance(obj, dict):
+        return False
+    detachable_joint = obj.get("detachable_joint", {})
+    return isinstance(detachable_joint, dict) and bool(detachable_joint.get("require_state", False))
+
+
+def _start_media_capture(runner, case, run_dir, log_path):
+    media = case["artifacts"]["media"]
+    media_dir = run_dir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable,
+        "-m",
+        "robot_sim_bringup.robot_domain.media_capture",
+        "--topic",
+        str(media["source_topic"]),
+        "--output-dir",
+        str(media_dir),
+        "--fps",
+        str(float(media.get("fps", 10.0))),
+    ]
+    if not media.get("screenshot", True):
+        command.append("--no-screenshot")
+    if not media.get("video", True):
+        command.append("--no-video")
+    process = runner.popen(command, log_path)
+    time.sleep(0.5)
+    if process.poll() is not None:
+        raise RuntimeError(f"media capture process exited early; see {log_path}")
+    return process
+
+
+def _stop_media_capture(process, case, run_dir):
+    if process.poll() is None:
+        try:
+            os.kill(process.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=20.0)
+    except subprocess.TimeoutExpired:
+        _terminate_process(process, signal.SIGKILL)
+    handle = getattr(process, "_robot_sim_log_handle", None)
+    if handle is not None and not handle.closed:
+        handle.close()
+    media_dir = run_dir / "media"
+    metadata_path = media_dir / "metadata.json"
+    if metadata_path.exists():
+        try:
+            metadata = _load_json_file(metadata_path)
+            metadata.setdefault("metadata", str(metadata_path))
+            return metadata
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"media metadata could not be read: {exc}",
+                "metadata": str(metadata_path),
+            }
+    media = case.get("artifacts", {}).get("media", {})
+    return {
+        "ok": False,
+        "error": "media metadata was not created",
+        "metadata": str(metadata_path),
+        "screenshot": str(media_dir / "final.png") if media.get("screenshot", True) else "",
+        "video": str(media_dir / "pick_place.mp4") if media.get("video", True) else "",
+        "frame_count": 0,
+        "duration_sec": 0.0,
+    }
+
+
+def _record_media_artifacts(metrics, media_metadata):
+    artifacts = metrics.setdefault("artifacts", {})
+    metadata_path = media_metadata.get("metadata")
+    if metadata_path:
+        artifacts["media_metadata"] = str(metadata_path)
+    screenshot = media_metadata.get("screenshot")
+    if screenshot:
+        artifacts["media_screenshot"] = str(screenshot)
+    video = media_metadata.get("video")
+    if video:
+        artifacts["media_video"] = str(video)
+    if screenshot or video or metadata_path:
+        artifacts["media_dir"] = str(Path(screenshot or video or metadata_path).parent)
+
+
+def _media_step_message(media_metadata):
+    if media_metadata.get("ok"):
+        return (
+            f"frames={media_metadata.get('frame_count', 0)} "
+            f"duration={media_metadata.get('duration_sec', 0.0):.2f}s"
+        )
+    return str(media_metadata.get("error") or "media capture failed")
+
+
+def _assert_required_media(case, media_metadata):
+    media = case.get("artifacts", {}).get("media", {})
+    if not media.get("required", False):
+        return
+    if not media_metadata.get("ok"):
+        raise RuntimeError(_media_step_message(media_metadata))
+    missing = []
+    screenshot_path = str(media_metadata.get("screenshot", ""))
+    video_path = str(media_metadata.get("video", ""))
+    if media.get("screenshot", True) and (not screenshot_path or not Path(screenshot_path).exists()):
+        missing.append("media/final.png")
+    if media.get("video", True) and (not video_path or not Path(video_path).exists()):
+        missing.append("media/pick_place.mp4")
+    if missing:
+        raise RuntimeError("required media artifacts missing: " + ", ".join(missing))
+
+
 def _terminate_process(process, sig):
     if process.poll() is None:
         try:
@@ -611,6 +826,9 @@ def _validation_metrics_summary(validation_metrics):
         "planning_time_sec": validation_metrics.get("planning_time_sec"),
         "execution_time_sec": validation_metrics.get("execution_time_sec"),
         "goal_position_error_m": validation_metrics.get("goal_position_error_m"),
+        "object_position_error_m": validation_metrics.get("object_position_error_m"),
+        "object_settled": validation_metrics.get("object_settled"),
+        "final_object_pose": validation_metrics.get("final_object_pose", {}),
         "min_tcp_clearance_m": validation_metrics.get("min_tcp_clearance_m"),
         "max_controller_error_rad": validation_metrics.get("max_controller_error_rad"),
         "peak_controller_error_rad": validation_metrics.get("peak_controller_error_rad"),
@@ -622,6 +840,7 @@ def _validation_metrics_summary(validation_metrics):
         "phases": validation_metrics.get("phases", []),
         "business_actions": validation_metrics.get("business_actions", []),
         "task_events": validation_metrics.get("task_events", []),
+        "task_event_summary": validation_metrics.get("task_event_summary", {}),
         "adapter_health": validation_metrics.get("adapter_health", []),
         "module_services": validation_metrics.get("module_services", []),
         "module_topics": validation_metrics.get("module_topics", []),
@@ -634,7 +853,7 @@ def _validation_metrics_summary(validation_metrics):
 def _write_reports(run_dir, manifest, metrics):
     report_md = _render_markdown_report(manifest, metrics)
     (run_dir / "report.md").write_text(report_md, encoding="utf-8")
-    report_html = _render_html_report(report_md)
+    report_html = _render_html_report(manifest, metrics)
     (run_dir / "report.html").write_text(report_html, encoding="utf-8")
 
 
@@ -687,12 +906,12 @@ def _render_markdown_report(manifest, metrics):
         "",
         "## Task Events",
         "",
-        "| Event | OK | Detail |",
+        "| Event | Status | Detail |",
         "| --- | --- | --- |",
     ])
     for event in metrics.get("task_events", []):
         lines.append(
-            f"| {event.get('name', '')} | {event.get('ok', '')} | `{event.get('detail', '')}` |"
+            f"| {event.get('name', '')} | {_event_status(event)} | `{event.get('detail', '')}` |"
         )
 
     if _has_module_metrics(metrics):
@@ -765,6 +984,8 @@ def _render_markdown_report(manifest, metrics):
         f"- Planning time: `{metrics.get('planning_time_sec', '')}` sec",
         f"- Execution time: `{metrics.get('execution_time_sec', '')}` sec",
         f"- Goal position error: `{metrics.get('goal_position_error_m', '')}` m",
+        f"- Object position error: `{metrics.get('object_position_error_m', '')}` m",
+        f"- Final object pose: `{metrics.get('final_object_pose', {})}`",
         f"- Minimum TCP clearance: `{metrics.get('min_tcp_clearance_m', '')}` m",
         f"- Max controller error: `{metrics.get('max_controller_error_rad', '')}` rad",
         f"- TF OK: `{metrics.get('tf_ok', '')}`",
@@ -789,32 +1010,418 @@ def _render_markdown_report(manifest, metrics):
         f"- Effective case: `{manifest['artifacts'].get('effective_case', '')}`",
         f"- Effective profile: `{manifest['artifacts'].get('effective_profile', '')}`",
         f"- Rosbag: `{manifest['artifacts'].get('rosbag', '')}`",
+        f"- Media metadata: `{manifest['artifacts'].get('media_metadata', '')}`",
+        f"- Final PNG: `{manifest['artifacts'].get('media_screenshot', '')}`",
+        f"- Pick-place MP4: `{manifest['artifacts'].get('media_video', '')}`",
         f"- Simulation log: `{manifest['artifacts'].get('simulation_log', '')}`",
         "",
     ])
     return "\n".join(lines)
 
 
-def _render_html_report(markdown_text):
-    escaped = html.escape(markdown_text)
+def _render_html_report(manifest, metrics):
+    status = "PASS" if metrics.get("passed") else "FAIL"
+    run_dir = Path(manifest.get("run_dir", ""))
+    title = f"robot_sim Validation Report · {manifest.get('case', {}).get('name', '')}"
+    cards = [
+        ("Plan Success", _format_percent(metrics.get("plan_success_rate"))),
+        ("Execution", _format_duration(metrics.get("execution_time_sec"))),
+        ("Goal Error", _format_number(metrics.get("goal_position_error_m"), "m")),
+        ("Object Error", _format_number(metrics.get("object_position_error_m"), "m")),
+        ("Controller Error", _format_number(metrics.get("max_controller_error_rad"), "rad")),
+        ("TF", "OK" if metrics.get("tf_ok") else ("FAIL" if metrics.get("tf_ok") is False else "n/a")),
+        ("Task Events", _task_event_summary_text(metrics.get("task_event_summary", {}))),
+    ]
+    return "\n".join([
+        "<!doctype html>",
+        "<html lang=\"zh-CN\">",
+        "<head>",
+        "  <meta charset=\"utf-8\">",
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        f"  <title>{html.escape(title)}</title>",
+        "  <style>",
+        _report_css(),
+        "  </style>",
+        "</head>",
+        "<body>",
+        "  <main class=\"report-shell\">",
+        "    <section class=\"hero\">",
+        "      <div>",
+        "        <p class=\"eyebrow\">robot_sim validation report</p>",
+        f"        <h1>{html.escape(manifest.get('case', {}).get('name', 'unknown'))}</h1>",
+        f"        <p class=\"subtitle\">{html.escape(manifest.get('case', {}).get('description', '') or 'Simulation validation run')}</p>",
+        "      </div>",
+        f"      <div class=\"status-badge {_status_class(status)}\">{status}</div>",
+        "    </section>",
+        "    <section class=\"meta-grid\">",
+        _definition_card("Profile", manifest.get("launch", {}).get("profile", "")),
+        _definition_card("Mode", manifest.get("launch", {}).get("mode", "")),
+        _definition_card("Scene", manifest.get("scene", {}).get("name", "")),
+        _definition_card("Task", manifest.get("task", {}).get("type", metrics.get("task_type", ""))),
+        _definition_card("Started", manifest.get("started_at", "")),
+        _definition_card("Finished", manifest.get("finished_at", "")),
+        "    </section>",
+        _failure_html(metrics),
+        "    <section class=\"metric-grid\">",
+        *[_metric_card(label, value) for label, value in cards],
+        "    </section>",
+        _steps_html(metrics, run_dir),
+        _phases_html(metrics),
+        _business_actions_html(metrics),
+        _task_events_html(metrics),
+        _sensor_html(metrics),
+        _media_html(manifest, metrics, run_dir),
+        _artifacts_html(manifest, run_dir),
+        "  </main>",
+        "</body>",
+        "</html>",
+        "",
+    ])
+
+
+def _report_css():
+    return """
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --panel: #ffffff;
+      --panel-soft: #f8fafc;
+      --text: #122033;
+      --muted: #637089;
+      --line: #dbe3ee;
+      --pass: #0f8a5f;
+      --pass-bg: #dff8ed;
+      --fail: #bf2f2f;
+      --fail-bg: #ffe4e4;
+      --skip: #8a6515;
+      --skip-bg: #fff2c6;
+      --accent: #2457d6;
+      --shadow: 0 18px 48px rgba(24, 39, 75, 0.10);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 12% 0%, rgba(36, 87, 214, 0.14), transparent 28rem),
+        linear-gradient(180deg, #f8fbff 0%, var(--bg) 100%);
+      color: var(--text);
+      font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .report-shell { width: min(1180px, calc(100% - 40px)); margin: 32px auto 56px; }
+    .hero {
+      display: flex; justify-content: space-between; gap: 24px; align-items: center;
+      padding: 32px; border-radius: 28px; background: linear-gradient(135deg, #17213b, #244fbf);
+      color: #fff; box-shadow: var(--shadow);
+    }
+    .eyebrow { margin: 0 0 8px; text-transform: uppercase; letter-spacing: 0.12em; font-size: 12px; opacity: 0.76; }
+    h1 { margin: 0; font-size: clamp(28px, 4vw, 46px); line-height: 1.05; }
+    h2 { margin: 0 0 16px; font-size: 20px; }
+    .subtitle { margin: 12px 0 0; max-width: 720px; color: rgba(255,255,255,0.78); }
+    .status-badge { border-radius: 999px; padding: 12px 18px; font-weight: 800; letter-spacing: 0.08em; }
+    .status-pass { background: var(--pass-bg); color: var(--pass); }
+    .status-fail { background: var(--fail-bg); color: var(--fail); }
+    .status-skipped { background: var(--skip-bg); color: var(--skip); }
+    .meta-grid, .metric-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-top: 18px;
+    }
+    .card, .section {
+      background: rgba(255,255,255,0.92); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 8px 28px rgba(24,39,75,0.06);
+    }
+    .card { padding: 16px; }
+    .label { margin: 0 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; }
+    .value { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+    .metric-value { font-size: 24px; line-height: 1.1; }
+    .section { margin-top: 18px; padding: 22px; overflow: hidden; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; background: var(--panel-soft); }
+    tr:last-child td { border-bottom: 0; }
+    code { background: #eef3fb; border-radius: 7px; padding: 2px 6px; }
+    .pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 800; }
+    .muted { color: var(--muted); }
+    .failure { border-color: rgba(191,47,47,0.35); background: var(--fail-bg); }
+    .detail { max-width: 520px; overflow-wrap: anywhere; }
+    .media-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .media-preview { width: 100%; max-height: 560px; object-fit: contain; border-radius: 14px; border: 1px solid var(--line); background: #0b1020; }
+    @media (max-width: 720px) {
+      .hero { align-items: flex-start; flex-direction: column; padding: 24px; }
+      .section { padding: 16px; }
+      table { display: block; overflow-x: auto; }
+    }
+    """
+
+
+def _definition_card(label, value):
     return (
-        "<!doctype html>\n"
-        "<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        "<title>robot_sim validation report</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:980px;margin:32px auto;line-height:1.55;}"
-        "pre{white-space:pre-wrap;background:#f6f8fa;padding:16px;border-radius:6px;}</style>"
-        "</head><body><pre>"
-        + escaped
-        + "</pre></body></html>\n"
+        "      <article class=\"card\">"
+        f"<p class=\"label\">{html.escape(str(label))}</p>"
+        f"<p class=\"value\">{html.escape(str(value))}</p>"
+        "</article>"
     )
+
+
+def _metric_card(label, value):
+    return (
+        "      <article class=\"card\">"
+        f"<p class=\"label\">{html.escape(str(label))}</p>"
+        f"<p class=\"value metric-value\">{html.escape(str(value))}</p>"
+        "</article>"
+    )
+
+
+def _failure_html(metrics):
+    failures = list(metrics.get("validation_failures", []) or [])
+    if metrics.get("error"):
+        failures.insert(0, str(metrics["error"]))
+    if not failures:
+        return ""
+    rows = "".join(f"<li>{html.escape(str(failure))}</li>" for failure in failures)
+    return f"<section class=\"section failure\"><h2>Failure</h2><ul>{rows}</ul></section>"
+
+
+def _steps_html(metrics, run_dir):
+    rows = []
+    for step in metrics.get("steps", []):
+        status = str(step.get("status") or _step_status(step.get("passed"))).upper()
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(step.get('name', '')))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td>{html.escape(_format_duration(step.get('duration_sec')))}</td>"
+            f"<td>{_artifact_link(step.get('log', ''), run_dir)}</td>"
+            "</tr>"
+        )
+    return _table_section("Run Steps", ["Step", "Status", "Duration", "Log"], rows)
+
+
+def _phases_html(metrics):
+    rows = []
+    for index, phase in enumerate(metrics.get("phases", []), start=1):
+        status = "PASS" if phase.get("success") else "FAIL"
+        target = phase.get("target_pose", [])
+        target_text = ", ".join(_format_float(value) for value in target[:3]) if target else ""
+        actual = phase.get("actual_tcp_position") or []
+        actual_text = ", ".join(_format_float(value) for value in actual[:3]) if actual else ""
+        rows.append(
+            "<tr>"
+            f"<td>{index}</td>"
+            f"<td>{html.escape(str(phase.get('region') or phase.get('name') or ''))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td>{html.escape(str(phase.get('execution_mode') or 'moveit_pose_goal'))}</td>"
+            f"<td>{html.escape(_format_duration(phase.get('execution_time_sec')))}</td>"
+            f"<td><code>{html.escape(target_text)}</code></td>"
+            f"<td><code>{html.escape(actual_text)}</code></td>"
+            f"<td>{html.escape(_format_number(phase.get('waypoint_position_error_m'), 'm'))}</td>"
+            "</tr>"
+        )
+    return _table_section(
+        "Validation Phases",
+        ["#", "Region", "Status", "Mode", "Duration", "Target xyz", "Actual TCP xyz", "Waypoint Error"],
+        rows,
+    )
+
+
+def _business_actions_html(metrics):
+    rows = []
+    for action in metrics.get("business_actions", []):
+        detail = ", ".join(
+            f"{key}={value}"
+            for key, value in action.items()
+            if key not in ("name", "type")
+        )
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(action.get('name', '')))}</td>"
+            f"<td>{html.escape(str(action.get('type', '')))}</td>"
+            f"<td class=\"detail\"><code>{html.escape(detail)}</code></td>"
+            "</tr>"
+        )
+    return _table_section("Business Actions", ["Action", "Type", "Detail"], rows)
+
+
+def _task_events_html(metrics):
+    rows = []
+    for event in metrics.get("task_events", []):
+        status = _event_status(event)
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(event.get('name', '')))}</td>"
+            f"<td>{_status_pill(status)}</td>"
+            f"<td class=\"detail\">{html.escape(str(event.get('detail', '')))}</td>"
+            "</tr>"
+        )
+    return _table_section("Task Events", ["Event", "Status", "Detail"], rows)
+
+
+def _sensor_html(metrics):
+    rows = []
+    for topic, values in sorted(metrics.get("sensor_hz", {}).items()):
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(topic))}</code></td>"
+            f"<td>{html.escape(_format_number(values.get('hz'), 'Hz'))}</td>"
+            f"<td>{html.escape(str(values.get('samples', '')))}</td>"
+            f"<td>{_status_pill('PASS' if values.get('ok') else 'FAIL')}</td>"
+            "</tr>"
+        )
+    return _table_section("Sensor Hz", ["Topic", "Hz", "Samples", "Status"], rows)
+
+
+def _media_html(manifest, metrics, run_dir):
+    media = metrics.get("media", {})
+    artifacts = manifest.get("artifacts", {})
+    screenshot = media.get("screenshot") or artifacts.get("media_screenshot", "")
+    video = media.get("video") or artifacts.get("media_video", "")
+    if not screenshot and not video and not media:
+        return ""
+    summary = (
+        f"Frames: {html.escape(str(media.get('frame_count', '')))} · "
+        f"Duration: {html.escape(_format_duration(media.get('duration_sec')))} · "
+        f"Status: {html.escape('OK' if media.get('ok') else 'FAIL')}"
+    )
+    items = [f"<p class=\"muted\">{summary}</p>", "<div class=\"media-grid\">"]
+    if screenshot:
+        href = _relative_artifact_href(screenshot, run_dir)
+        items.append(
+            f"<img class=\"media-preview\" src=\"{html.escape(href, quote=True)}\" alt=\"Final validation frame\">"
+        )
+    if video:
+        href = _relative_artifact_href(video, run_dir)
+        items.append(
+            f"<video class=\"media-preview\" controls src=\"{html.escape(href, quote=True)}\"></video>"
+        )
+    items.append("</div>")
+    return "<section class=\"section\"><h2>Media</h2>" + "".join(items) + "</section>"
+
+
+def _artifacts_html(manifest, run_dir):
+    artifacts = manifest.get("artifacts", {})
+    rows = []
+    labels = {
+        "manifest": "Manifest",
+        "metrics": "Metrics",
+        "events": "Events",
+        "effective_case": "Effective Case",
+        "effective_profile": "Effective Profile",
+        "report_md": "Markdown Report",
+        "robot_urdf": "Robot URDF",
+        "simulation_log": "Simulation Log",
+        "rosbag": "Rosbag",
+        "media_metadata": "Media Metadata",
+        "media_screenshot": "Final PNG",
+        "media_video": "Pick-place MP4",
+    }
+    for key, label in labels.items():
+        value = artifacts.get(key, "")
+        if not value:
+            continue
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(label)}</td>"
+            f"<td>{_artifact_link(value, run_dir)}</td>"
+            "</tr>"
+        )
+    return _table_section("Artifacts", ["Artifact", "Path"], rows)
+
+
+def _table_section(title, headers, rows):
+    if not rows:
+        return (
+            f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
+            "<p class=\"muted\">No data recorded.</p></section>"
+        )
+    head = "".join(f"<th>{html.escape(str(header))}</th>" for header in headers)
+    body = "\n".join(rows)
+    return (
+        f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
+        f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></section>"
+    )
+
+
+def _status_pill(status):
+    status = str(status or "").upper()
+    return f"<span class=\"pill {_status_class(status)}\">{html.escape(status)}</span>"
+
+
+def _status_class(status):
+    status = str(status or "").upper()
+    if status == "PASS":
+        return "status-pass"
+    if status == "SKIPPED":
+        return "status-skipped"
+    return "status-fail"
+
+
+def _artifact_link(value, run_dir):
+    value = str(value or "")
+    if not value:
+        return ""
+    label = value
+    href = _relative_artifact_href(value, run_dir)
+    label = href
+    return f"<a href=\"{html.escape(href, quote=True)}\"><code>{html.escape(label)}</code></a>"
+
+
+def _relative_artifact_href(value, run_dir):
+    href = str(value or "")
+    try:
+        path = Path(href)
+        if path.is_absolute() and run_dir:
+            return os.path.relpath(path, run_dir)
+    except Exception:
+        pass
+    return href
+
+
+def _task_event_summary_text(summary):
+    if not summary:
+        return "n/a"
+    return " / ".join(
+        f"{key} {summary.get(key, 0)}"
+        for key in ("PASS", "FAIL", "SKIPPED")
+        if key in summary
+    )
+
+
+def _format_duration(value):
+    if isinstance(value, (int, float)):
+        return f"{value:.2f}s"
+    return ""
+
+
+def _format_percent(value):
+    if isinstance(value, (int, float)):
+        return f"{value * 100:.0f}%"
+    return "n/a"
+
+
+def _format_number(value, unit=""):
+    if isinstance(value, (int, float)):
+        suffix = f" {unit}" if unit else ""
+        return f"{value:.3f}{suffix}"
+    return "n/a"
+
+
+def _format_float(value):
+    if isinstance(value, (int, float)):
+        return f"{value:.3f}"
+    return str(value)
 
 
 def _artifact_manifest(run_dir):
     rosbag_entries = list((run_dir / "rosbag").glob("*/metadata.yaml"))
     rosbag = str(rosbag_entries[0].parent) if rosbag_entries else ""
+    events_path = run_dir / "events.ndjson"
+    media_dir = run_dir / "media"
+    media_metadata = media_dir / "metadata.json"
+    media_screenshot = media_dir / "final.png"
+    media_video = media_dir / "pick_place.mp4"
     return {
         "manifest": str(run_dir / "manifest.json"),
         "metrics": str(run_dir / "metrics.json"),
+        "events": str(events_path) if events_path.exists() else "",
         "effective_case": str(run_dir / "effective_case.yaml"),
         "effective_profile": str(run_dir / "effective_profile.yaml"),
         "report_md": str(run_dir / "report.md"),
@@ -822,6 +1429,9 @@ def _artifact_manifest(run_dir):
         "robot_urdf": str(run_dir / "robot.urdf"),
         "simulation_log": str(run_dir / "logs" / "sim.launch.log"),
         "rosbag": rosbag,
+        "media_metadata": str(media_metadata) if media_metadata.exists() else "",
+        "media_screenshot": str(media_screenshot) if media_screenshot.exists() else "",
+        "media_video": str(media_video) if media_video.exists() else "",
     }
 
 
@@ -886,6 +1496,57 @@ def _load_json_file(path):
         return json.load(handle)
 
 
+def _write_events(run_dir, manifest, metrics):
+    path = run_dir / "events.ndjson"
+    run_id = Path(manifest.get("run_dir") or run_dir).name
+    metrics.setdefault("artifacts", {})["events"] = str(path)
+    sequence = 0
+    with open(path, "w", encoding="utf-8") as handle:
+        for step in metrics.get("steps", []):
+            sequence += 1
+            event = {
+                "run_id": run_id,
+                "sequence": sequence,
+                "timestamp": step.get("finished_at") or step.get("started_at") or _utc_now(),
+                "scope": "step",
+                "name": str(step.get("name", "")),
+                "status": str(step.get("status") or _step_status(step.get("passed", False))),
+                "message": str(step.get("message") or step.get("error") or ""),
+                "data": {
+                    "log": step.get("log", ""),
+                    "returncode": step.get("returncode"),
+                    "duration_sec": step.get("duration_sec"),
+                },
+            }
+            handle.write(json.dumps(event, sort_keys=True) + "\n")
+        for event in metrics.get("task_events", []):
+            sequence += 1
+            normalized = {
+                "run_id": run_id,
+                "sequence": sequence,
+                "timestamp": str(event.get("timestamp") or _utc_now()),
+                "scope": "task",
+                "name": str(event.get("name", "")),
+                "status": _event_status(event),
+                "message": str(event.get("message") or event.get("detail") or ""),
+                "data": dict(event.get("data", {})),
+            }
+            if event.get("error"):
+                normalized["data"]["error"] = event["error"]
+            handle.write(json.dumps(normalized, sort_keys=True) + "\n")
+        sequence += 1
+        handle.write(json.dumps({
+            "run_id": run_id,
+            "sequence": sequence,
+            "timestamp": manifest.get("finished_at") or _utc_now(),
+            "scope": "run",
+            "name": "run_finished",
+            "status": "PASS" if metrics.get("passed") else "FAIL",
+            "message": str(metrics.get("error", "")),
+            "data": {"exit_code": manifest.get("exit_code")},
+        }, sort_keys=True) + "\n")
+
+
 def _write_json(path, value):
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(value, handle, indent=2, sort_keys=True)
@@ -898,6 +1559,13 @@ def _utc_now():
 
 def _step_status(passed):
     return "PASS" if passed else "FAIL"
+
+
+def _event_status(event):
+    status = event.get("status")
+    if status:
+        return str(status).upper()
+    return "PASS" if event.get("ok", True) else "FAIL"
 
 
 def _safe_id(value):

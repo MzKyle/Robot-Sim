@@ -101,11 +101,13 @@ Validation cases:
 | `industrial_obstacle_clearance` | Fanuc industrial obstacle avoidance |
 | `industrial_fixture_to_pallet` | Fixture-to-pallet industrial motion |
 | `industrial_planning_goal` | Industrial planning target smoke check |
-| `panda_pick_place` | Panda tabletop pick-place planning |
+| `panda_pick_place` | Panda tabletop pick-place execution with gripper commands, DetachableJoint attach/detach, final object error validation, PNG, and MP4 artifacts |
 | `sensor_calibration` | Multi-view sensor calibration workflow |
 | `conveyor_sorting` | Conveyor sorting workflow |
 | `weld_pre_positioning_scan_and_move` | Pre-weld 3D localization plus MoveIt jog |
 | `weld_2d_lateral_correction_dry_run` | 2D weld correction dry run |
+
+`panda_pick_place` uses Gazebo DetachableJoint for the fixed logical attach. `run_case` first sends a setup detach because Gazebo DetachableJoint starts in an attached state; the formal grasp/place validation then confirms the runtime `attached` and `detached` transitions. The gripper open/close commands are real controller actions, but attach does not depend on finger contact, friction, or grip force and is not a high-fidelity contact grasp.
 
 The two welding cases are legacy integration assets and require the external
 `ROS2_Motion_Planner` workspace plus project-local paths documented in the

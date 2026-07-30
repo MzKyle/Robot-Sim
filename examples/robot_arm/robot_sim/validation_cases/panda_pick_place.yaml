@@ -7,7 +7,7 @@ launch:
   profile: panda
   mode: full
   layout: single
-  timeout_sec: 120.0
+  timeout_sec: 180.0
   sensor_overrides: ""
 
 scene:
@@ -17,11 +17,31 @@ scene:
 task:
   type: pick_place
   seed: 13
-  pick_region: pick_approach
-  place_region: place_approach
+  waypoints:
+    - pick_pregrasp
+    - pick_grasp
+    - pick_lift
+    - place_pregrasp
+    - place_drop
+    - place_retreat
+  joint_waypoints:
+    pick_pregrasp: [0.0, -0.78, 0.0, -2.25, 0.0, 1.48, 0.78]
+    pick_grasp: [0.0, -0.78, 0.0, -2.25, 0.0, 1.48, 0.78]
+    pick_lift: [0.15, -0.82, 0.10, -2.20, 0.05, 1.42, 0.70]
+    place_pregrasp: [0.35, -0.85, 0.15, -2.15, 0.10, 1.35, 0.60]
+    place_drop: [0.35, -0.85, 0.15, -2.15, 0.10, 1.35, 0.60]
+    place_retreat: [0.20, -0.80, 0.05, -2.25, 0.05, 1.45, 0.72]
+  pick_region: pick_grasp
+  place_region: place_drop
   object:
     model: pick_red_cube
     attach_link: panda_link8
+    gazebo_attach_link: panda_link7
+    child_link: link
+    target_region: place_target
+    pose_tolerance_m: 0.08
+    detachable_joint:
+      require_state: true
   gripper:
     controller: gripper_controller
     open_positions: [0.04, 0.04]
@@ -33,7 +53,9 @@ task:
     planning_time_sec: 8.0
     velocity_scaling: 0.08
     acceleration_scaling: 0.08
-    execute: false
+    joint_branch_tolerance_rad: 1.2
+    joint_waypoint_duration_sec: 3.0
+    execute: true
 
 planning_scene:
   apply: true
@@ -44,6 +66,7 @@ expect:
   position_tolerance_m: 0.12
   orientation_tolerance_rad: 3.14159
   max_goal_position_error_m: 0.25
+  max_object_position_error_m: 0.05
   min_tcp_clearance_m: 0.01
   max_controller_error_rad: 0.50
   required_sensor_min_hz: 1.0
@@ -60,4 +83,11 @@ artifacts:
     topic_group: all
     compression: false
     extra_topics: []
+  media:
+    enabled: true
+    source_topic: /tabletop_pick_place/director/image
+    screenshot: true
+    video: true
+    fps: 10.0
+    required: true
   reports: [md, html]
