@@ -201,6 +201,7 @@
         "position_tolerance_m": { "type": "number" },
         "orientation_tolerance_rad": { "type": "number" },
         "max_goal_position_error_m": { "type": "number" },
+        "max_object_position_error_m": { "type": "number" },
         "min_tcp_clearance_m": { "type": "number" },
         "max_controller_error_rad": { "type": "number" },
         "required_sensor_min_hz": { "type": "number" },
@@ -383,6 +384,19 @@
         "reports": {
           "type": "array",
           "items": { "enum": ["md", "html"] }
+        },
+        "media": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "source_topic", "screenshot", "video", "fps", "required"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "source_topic": { "type": "string", "minLength": 1 },
+            "screenshot": { "type": "boolean" },
+            "video": { "type": "boolean" },
+            "fps": { "type": "number" },
+            "required": { "type": "boolean" }
+          }
         }
       }
     }

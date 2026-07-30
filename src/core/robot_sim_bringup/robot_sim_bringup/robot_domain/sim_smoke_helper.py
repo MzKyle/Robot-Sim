@@ -1,11 +1,13 @@
 import argparse
 import json
 import math
+import os
 import random
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -17,8 +19,6 @@ from robot_sim_bringup.robot_domain.sim_config_loader import load_sim_mode, load
 from robot_sim_bringup.robot_domain.gazebo_actions import (
     detachable_joint_topics,
     publish_empty,
-    topic_exists,
-    topic_json_once,
     wait_for_model_pose,
 )
 from robot_sim_bringup.robot_domain.task_runners import get_task_runner
@@ -859,6 +859,15 @@ def command_validation_case_json(args):
     return SUCCESS
 
 
+def command_prepare_detachable_joint(args):
+    case = load_validation_case(args.validation_case)
+    event = _prepare_detachable_joint_initial_state(case, args.timeout)
+    print(json.dumps(event, indent=2, sort_keys=True))
+    if _task_event_status(event) == "FAIL":
+        raise RuntimeError(event.get("detail", "DetachableJoint preparation failed"))
+    return SUCCESS
+
+
 def command_validate_case(args):
     metrics = {
         "case_name": str(args.validation_case),
@@ -973,6 +982,7 @@ def _run_validation_case(args):
         controller_state_callback,
         10,
     )
+    detachable_state_monitor = None
 
     try:
         if not action_client.wait_for_server(timeout_sec=args.timeout):
@@ -988,6 +998,7 @@ def _run_validation_case(args):
             )
 
         phase_results = []
+        detachable_state_monitor = _detachable_joint_state_monitor_for_case(case)
         task_events = _task_before_phases(node, context, case, args.timeout)
         for index, (region_name, target_pose) in enumerate(target_poses):
             task_events.extend(_task_before_phase(node, context, case, index, region_name, args.timeout))
@@ -1031,7 +1042,15 @@ def _run_validation_case(args):
                     },
                 ))
                 break
-            task_events.extend(_task_after_phase(node, context, case, index, region_name, args.timeout))
+            task_events.extend(_task_after_phase(
+                node,
+                context,
+                case,
+                index,
+                region_name,
+                args.timeout,
+                detachable_state_monitor,
+            ))
         settled_controller_error = _settled_controller_error(node, controller_state)
 
         sensor_hz = _validation_sensor_hz(node, context, criteria)
@@ -1056,6 +1075,7 @@ def _run_validation_case(args):
             if final_point is not None
             else None
         )
+        object_metrics = _object_pose_metrics(task_events)
 
         metrics = {
             "case_name": case["name"],
@@ -1085,6 +1105,7 @@ def _run_validation_case(args):
             ),
             "moveit_execute": bool(case["moveit"].get("execute", True)),
             "goal_position_error_m": goal_error,
+            **object_metrics,
             "min_tcp_clearance_m": min_clearance,
             "max_controller_error_rad": settled_controller_error,
             "peak_controller_error_rad": controller_state["peak_error"],
@@ -1097,6 +1118,8 @@ def _run_validation_case(args):
         metrics["passed"] = _validation_passed(metrics, criteria, MoveItErrorCodes.SUCCESS)
         return metrics
     finally:
+        if detachable_state_monitor is not None:
+            detachable_state_monitor.close()
         node.destroy_subscription(controller_sub)
         action_client.destroy()
         node.destroy_node()
@@ -1333,10 +1356,18 @@ def _execute_joint_waypoint(
             duration_sec=duration_sec,
             sample_fn=lambda: _sample_tcp_point(tf_buffer, case, tcp_points),
         )
-        _sample_tcp_point(tf_buffer, case, tcp_points)
+        actual_point = _sample_tcp_point(tf_buffer, case, tcp_points)
+        waypoint_error = (
+            _distance(actual_point, target_pose[:3])
+            if actual_point is not None
+            else None
+        )
         return {
             "success": True,
             "target_pose": list(target_pose),
+            "waypoint_target_position": list(target_pose[:3]),
+            "actual_tcp_position": list(actual_point) if actual_point is not None else None,
+            "waypoint_position_error_m": waypoint_error,
             "moveit_error_code": MoveItErrorCodes.SUCCESS,
             "planning_time_sec": 0.0,
             "execution_time_sec": time.monotonic() - started,
@@ -1478,11 +1509,46 @@ def _expected_topic_metrics(case, sensor_hz, criteria):
     return result
 
 
+def _object_pose_metrics(task_events):
+    for event in reversed(task_events):
+        if event.get("name") not in ("verify_object_pose", "verify_gazebo_pose"):
+            continue
+        data = event.get("data", {})
+        if not isinstance(data, dict):
+            continue
+        result = {
+            "object_position_error_m": data.get("object_position_error_m", data.get("center_error_m")),
+            "object_settled": data.get("settled"),
+        }
+        if data.get("position") is not None:
+            result["final_object_pose"] = {
+                "model": data.get("model"),
+                "world": data.get("world"),
+                "position": data.get("position"),
+                "orientation": data.get("orientation", {}),
+                "target_position": data.get("target_position"),
+            }
+        return result
+    return {
+        "object_position_error_m": None,
+        "object_settled": None,
+    }
+
+
 def _validation_passed(metrics, criteria, success_code):
     failures = metrics["failures"]
     for index, phase in enumerate(metrics.get("phases", [])):
         if not phase.get("success"):
             failures.append(f"phase {index + 1} move failed")
+        if metrics.get("moveit_execute", True) and phase.get("execution_mode") == "joint_trajectory":
+            waypoint_error = phase.get("waypoint_position_error_m")
+            if waypoint_error is None:
+                failures.append(f"phase {index + 1} waypoint position error unavailable")
+            elif waypoint_error > criteria["position_tolerance_m"] + 1e-9:
+                failures.append(
+                    f"phase {index + 1} waypoint error "
+                    f"{waypoint_error:.3f} > {criteria['position_tolerance_m']:.3f}"
+                )
     failed_events = [
         event
         for event in metrics.get("task_events", [])
@@ -1502,6 +1568,16 @@ def _validation_passed(metrics, criteria, success_code):
         elif goal_error > criteria["max_goal_position_error_m"]:
             failures.append(
                 f"goal error {goal_error:.3f} > {criteria['max_goal_position_error_m']:.3f}"
+            )
+
+    max_object_error = criteria.get("max_object_position_error_m")
+    if max_object_error is not None:
+        object_error = metrics.get("object_position_error_m")
+        if object_error is None:
+            failures.append("object position error unavailable")
+        elif object_error > max_object_error + 1e-9:
+            failures.append(
+                f"object position error {object_error:.3f} > {max_object_error:.3f}"
             )
 
     clearance = metrics.get("min_tcp_clearance_m")
@@ -1577,7 +1653,7 @@ def _task_before_phase(node, context, case, index, region_name, timeout):
     return []
 
 
-def _task_after_phase(node, context, case, index, region_name, timeout):
+def _task_after_phase(node, context, case, index, region_name, timeout, detachable_state_monitor=None):
     task_type = case["task_type"]
     last_index = len(case.get("task_regions", [])) - 1
     events = []
@@ -1589,9 +1665,14 @@ def _task_after_phase(node, context, case, index, region_name, timeout):
             ))
         else:
             events.append(_send_gripper(node, context, case, "close", timeout))
-        events.append(_gazebo_attach_object(case, timeout))
+        events.append(_gazebo_attach_object(case, timeout, state_monitor=detachable_state_monitor))
     if task_type == "pick_place" and _is_pick_place_place_phase(case, index, region_name):
-        events.append(_gazebo_detach_object(case, timeout, "detach_object"))
+        events.append(_gazebo_detach_object(
+            case,
+            timeout,
+            "detach_object",
+            state_monitor=detachable_state_monitor,
+        ))
         if _is_plan_only_case(case):
             events.append(_task_skipped(
                 "gripper_open",
@@ -1601,9 +1682,19 @@ def _task_after_phase(node, context, case, index, region_name, timeout):
             events.append(_send_gripper(node, context, case, "open", timeout))
         events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_object_pose"))
     if task_type == "fixture_to_pallet" and index == 0:
-        events.append(_gazebo_attach_object(case, timeout, "attach_workpiece"))
+        events.append(_gazebo_attach_object(
+            case,
+            timeout,
+            "attach_workpiece",
+            state_monitor=detachable_state_monitor,
+        ))
     if task_type == "fixture_to_pallet" and index == last_index:
-        events.append(_gazebo_detach_object(case, timeout, "detach_workpiece"))
+        events.append(_gazebo_detach_object(
+            case,
+            timeout,
+            "detach_workpiece",
+            state_monitor=detachable_state_monitor,
+        ))
         events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_gazebo_pose"))
     if task_type == "sensor_calibration":
         events.append(_task_action_not_implemented(
@@ -1802,15 +1893,218 @@ def _is_pick_place_place_phase(case, index, region_name):
     return int(index) == len(case.get("task_regions", [])) - 1
 
 
-def _gazebo_attach_object(case, timeout, name="attach_object"):
-    return _gazebo_detachable_joint_command(case, "attach", timeout, name)
+def _gazebo_attach_object(case, timeout, name="attach_object", state_monitor=None):
+    return _gazebo_detachable_joint_command(case, "attach", timeout, name, state_monitor=state_monitor)
 
 
-def _gazebo_detach_object(case, timeout, name="detach_object"):
-    return _gazebo_detachable_joint_command(case, "detach", timeout, name)
+def _gazebo_detach_object(case, timeout, name="detach_object", state_monitor=None):
+    return _gazebo_detachable_joint_command(case, "detach", timeout, name, state_monitor=state_monitor)
 
 
-def _gazebo_detachable_joint_command(case, action, timeout, name):
+def _detachable_joint_state_monitor_for_case(case):
+    if _is_plan_only_case(case):
+        return None
+    obj = _task_object(case)
+    detachable_config = obj.get("detachable_joint", {})
+    if not isinstance(detachable_config, dict):
+        detachable_config = {}
+    if not bool(detachable_config.get("require_state", False)):
+        return None
+    state_topic = detachable_joint_topics(case).get("state")
+    if not state_topic:
+        return None
+    return _DetachableJointStateMonitor.create(state_topic)
+
+
+def _prepare_detachable_joint_initial_state(case, timeout):
+    if _is_plan_only_case(case):
+        return _task_skipped(
+            "detachable_joint_prepare_detached",
+            "task.moveit.execute=false; DetachableJoint initial detach was not sent",
+        )
+    obj = _task_object(case)
+    detachable_config = obj.get("detachable_joint", {})
+    if not isinstance(detachable_config, dict):
+        detachable_config = {}
+    if not bool(detachable_config.get("require_state", False)):
+        return _task_skipped(
+            "detachable_joint_prepare_detached",
+            "detachable_joint.require_state=false; initial detach not required",
+        )
+    monitor = _detachable_joint_state_monitor_for_case(case)
+    try:
+        event = _gazebo_detach_object(
+            case,
+            timeout,
+            "detachable_joint_prepare_detached",
+            state_monitor=monitor,
+        )
+    finally:
+        if monitor is not None:
+            monitor.close()
+    if (
+        _task_event_status(event) == "FAIL"
+        and "state was not received" in str(event.get("detail", ""))
+    ):
+        data = dict(event.get("data", {}))
+        data["assumed_already_detached"] = True
+        return _task_event(
+            "detachable_joint_prepare_detached",
+            True,
+            "DetachableJoint initial detach command published; no transition observed, assuming already detached",
+            data=data,
+        )
+    return event
+
+
+class _DetachableJointStateMonitor:
+    def __init__(
+        self,
+        state_topic,
+        condition,
+        states,
+        ready,
+        *,
+        transport,
+        node=None,
+        process=None,
+        thread=None,
+    ):
+        self.state_topic = state_topic
+        self._condition = condition
+        self._states = states
+        self.ready = ready
+        self.transport = transport
+        self._node = node
+        self._process = process
+        self._thread = thread
+
+    @classmethod
+    def create(cls, state_topic):
+        monitor = cls._create_cli(state_topic)
+        if monitor is not None:
+            return monitor
+        return cls._create_python_transport(state_topic)
+
+    @classmethod
+    def _create_cli(cls, state_topic):
+        if shutil.which("gz") is None:
+            return None
+        condition = threading.Condition()
+        states = []
+        baseline_subscribers = _gz_topic_subscriber_count(state_topic, timeout=0.5)
+        try:
+            process = subprocess.Popen(
+                ["gz", "topic", "-e", "--json-output", "-t", state_topic],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except Exception:
+            return None
+
+        def _read_states():
+            stream = process.stdout
+            if stream is None:
+                return
+            for line in stream:
+                state = _detachable_joint_state_from_text(line)
+                if state is None:
+                    continue
+                with condition:
+                    states.append(state)
+                    condition.notify_all()
+
+        thread = threading.Thread(target=_read_states, name="detachable_joint_state_monitor", daemon=True)
+        thread.start()
+        ready = _wait_for_gz_topic_subscriber_count(
+            state_topic,
+            baseline_subscribers + 1,
+            timeout=5.0,
+        )
+        return cls(
+            state_topic,
+            condition,
+            states,
+            ready,
+            transport="cli-monitor",
+            process=process,
+            thread=thread,
+        )
+
+    @classmethod
+    def _create_python_transport(cls, state_topic):
+        try:
+            os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+            import gz.transport13 as gz_transport
+            from gz.msgs10.stringmsg_pb2 import StringMsg
+        except Exception:
+            return None
+
+        condition = threading.Condition()
+        states = []
+        baseline_subscribers = _gz_topic_subscriber_count(state_topic, timeout=0.5)
+
+        def _on_state(message):
+            state = _detachable_joint_state_from_payload({"data": getattr(message, "data", "")})
+            if state is None:
+                return
+            with condition:
+                states.append(state)
+                condition.notify_all()
+
+        try:
+            node = gz_transport.Node()
+            if not node.subscribe(StringMsg, state_topic, _on_state):
+                return None
+        except Exception:
+            return None
+
+        ready = _wait_for_gz_topic_subscriber_count(
+            state_topic,
+            baseline_subscribers + 1,
+            timeout=5.0,
+        )
+        return cls(
+            state_topic,
+            condition,
+            states,
+            ready,
+            transport="python-monitor",
+            node=node,
+        )
+
+    def checkpoint(self):
+        with self._condition:
+            return len(self._states)
+
+    def wait_for_transition(self, after_index, timeout):
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        with self._condition:
+            while len(self._states) <= int(after_index):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._condition.wait(timeout=remaining)
+            return self._states[int(after_index)]
+
+    def close(self):
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=1.0)
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
+def _gazebo_detachable_joint_command(case, action, timeout, name, state_monitor=None):
     if _is_plan_only_case(case):
         return _task_skipped(
             name,
@@ -1825,15 +2119,57 @@ def _gazebo_detachable_joint_command(case, action, timeout, name):
 
     topics = detachable_joint_topics(case)
     topic = topics[action]
-    if not topic_exists(topic, timeout):
+    state_topic = topics["state"]
+    detachable_config = obj.get("detachable_joint", {})
+    if not isinstance(detachable_config, dict):
+        detachable_config = {}
+    require_state = bool(detachable_config.get("require_state", False))
+    endpoint_timeout = 0.5 if require_state else min(float(timeout), 5.0)
+    command_topic_available = _wait_for_gz_topic_subscriber_count(
+        topic,
+        1,
+        timeout=endpoint_timeout,
+    )
+    if not require_state and not command_topic_available:
         return _task_event(
             name,
             False,
             f"Gazebo detachable joint topic is not available: {topic}",
             data={"topic": topic, "model": model, "action": action},
         )
+    state_topic_available = (
+        _wait_for_gz_topic_publisher_count(state_topic, 1, timeout=endpoint_timeout)
+        if state_topic
+        else False
+    )
+    if require_state and not state_topic:
+        return _task_event(
+            name,
+            False,
+            f"Gazebo detachable joint state topic is not available: {state_topic}",
+            data={"topic": topic, "state_topic": state_topic, "model": model, "action": action},
+        )
     try:
-        result = publish_empty(topic, timeout)
+        if state_monitor is not None and require_state:
+            checkpoint = state_monitor.checkpoint()
+            result = publish_empty(topic, timeout)
+            transition = {
+                "publish": result,
+                "state": state_monitor.wait_for_transition(
+                    checkpoint,
+                    timeout=max(1.0, min(float(timeout), 20.0)),
+                ) if result["ok"] else None,
+                "output": "",
+                "listener_ready": bool(getattr(state_monitor, "ready", False)),
+                "transport": getattr(state_monitor, "transport", "monitor"),
+            }
+        else:
+            transition = (
+                _publish_empty_and_wait_detachable_state(topic, state_topic, timeout)
+                if require_state and state_topic
+                else {"publish": publish_empty(topic, timeout), "state": None, "output": ""}
+            )
+        result = transition["publish"]
     except Exception as exc:
         return _task_event(
             name,
@@ -1849,37 +2185,285 @@ def _gazebo_detachable_joint_command(case, action, timeout, name):
             data={"topic": topic, "model": model, "action": action, "returncode": result["returncode"]},
         )
 
-    state = _detachable_joint_state(topics["state"], timeout)
-    expected = action == "attach"
+    state = transition.get("state")
+    expected = "attached" if action == "attach" else "detached"
+    if require_state and state is None:
+        return _task_event(
+            name,
+            False,
+            f"Gazebo detachable joint {action} state was not received on {state_topic}",
+            data={
+                "topic": topic,
+                "state_topic": state_topic,
+                "model": model,
+                "action": action,
+                "command_topic_available": command_topic_available,
+                "state_topic_available": state_topic_available,
+                "state_listener_ready": transition.get("listener_ready"),
+                "state_transport": transition.get("transport"),
+            },
+        )
     if state is not None and state != expected:
         return _task_event(
             name,
             False,
             f"Gazebo detachable joint state mismatch after {action}: expected {expected}, got {state}",
-            data={"topic": topic, "state_topic": topics["state"], "model": model, "state": state},
+            data={
+                "topic": topic,
+                "state_topic": state_topic,
+                "model": model,
+                "action": action,
+                "state": state,
+                "command_topic_available": command_topic_available,
+                "state_topic_available": state_topic_available,
+                "state_listener_ready": transition.get("listener_ready"),
+                "state_transport": transition.get("transport"),
+            },
         )
 
     detail = f"Gazebo detachable joint {action} command published for model={model}"
     if state is None:
         detail += "; state sample unavailable"
+    else:
+        detail += f"; state={state}"
     return _task_event(
         name,
         True,
         detail,
-        data={"topic": topic, "state_topic": topics["state"], "model": model, "action": action, "state": state},
+        data={
+            "topic": topic,
+            "state_topic": state_topic,
+            "model": model,
+            "action": action,
+            "state": state,
+            "command_topic_available": command_topic_available,
+            "state_topic_available": state_topic_available,
+            "state_listener_ready": transition.get("listener_ready"),
+            "state_transport": transition.get("transport"),
+        },
     )
 
 
-def _detachable_joint_state(topic, timeout):
-    if not topic or not topic_exists(topic, timeout):
+def _publish_empty_and_wait_detachable_state(topic, state_topic, timeout):
+    transition = _publish_empty_and_wait_detachable_state_with_python_transport(
+        topic,
+        state_topic,
+        timeout,
+    )
+    if transition is not None:
+        return transition
+    return _publish_empty_and_wait_detachable_state_with_cli(topic, state_topic, timeout)
+
+
+def _publish_empty_and_wait_detachable_state_with_python_transport(topic, state_topic, timeout):
+    wait_timeout = max(1.0, min(float(timeout), 20.0))
+    try:
+        os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+        import gz.transport13 as gz_transport
+        from gz.msgs10.stringmsg_pb2 import StringMsg
+    except Exception:
         return None
-    payload = topic_json_once(topic, min(float(timeout), 1.0))
+
+    observed = []
+    observed_event = threading.Event()
+    baseline_subscribers = _gz_topic_subscriber_count(state_topic, timeout=0.5)
+
+    def _on_state(message):
+        state = _detachable_joint_state_from_payload({"data": getattr(message, "data", "")})
+        if state is not None:
+            observed.append(state)
+            observed_event.set()
+
+    try:
+        node = gz_transport.Node()
+        if not node.subscribe(StringMsg, state_topic, _on_state):
+            return None
+    except Exception:
+        return None
+
+    listener_ready = _wait_for_gz_topic_subscriber_count(
+        state_topic,
+        baseline_subscribers + 1,
+        timeout=min(wait_timeout, 5.0),
+    )
+    if listener_ready:
+        time.sleep(0.1)
+    else:
+        time.sleep(0.25)
+    publish_result = publish_empty(topic, timeout)
+    if publish_result["ok"]:
+        observed_event.wait(wait_timeout)
+    return {
+        "publish": publish_result,
+        "state": observed[0] if observed else None,
+        "output": "\n".join(observed),
+        "listener_ready": listener_ready,
+        "transport": "python",
+    }
+
+
+def _publish_empty_and_wait_detachable_state_with_cli(topic, state_topic, timeout):
+    wait_timeout = max(1.0, min(float(timeout), 20.0))
+    baseline_subscribers = _gz_topic_subscriber_count(state_topic, timeout=0.5)
+    listener = subprocess.Popen(
+        ["gz", "topic", "-e", "-n", "1", "--json-output", "-t", state_topic],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    listener_ready = _wait_for_gz_topic_subscriber_count(
+        state_topic,
+        baseline_subscribers + 1,
+        timeout=min(wait_timeout, 5.0),
+    )
+    if listener_ready:
+        time.sleep(0.1)
+    else:
+        time.sleep(0.25)
+    publish_result = publish_empty(topic, timeout)
+    output = ""
+    state = None
+    if publish_result["ok"]:
+        try:
+            output, _ = listener.communicate(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            listener.terminate()
+            try:
+                output, _ = listener.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                listener.kill()
+                output, _ = listener.communicate(timeout=0.5)
+        state = _detachable_joint_state_from_text(output)
+    elif listener.poll() is None:
+        listener.terminate()
+        try:
+            output, _ = listener.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            listener.kill()
+            output, _ = listener.communicate(timeout=0.5)
+    return {
+        "publish": publish_result,
+        "state": state,
+        "output": output,
+        "listener_ready": listener_ready,
+        "transport": "cli",
+    }
+
+
+def _wait_for_gz_topic_subscriber_count(topic, minimum_count, timeout):
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    while time.monotonic() < deadline:
+        if _gz_topic_subscriber_count(topic, timeout=0.5) >= int(minimum_count):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _wait_for_gz_topic_publisher_count(topic, minimum_count, timeout):
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    while time.monotonic() < deadline:
+        if _gz_topic_publisher_count(topic, timeout=0.5) >= int(minimum_count):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _gz_topic_subscriber_count(topic, timeout=1.0):
+    return _gz_topic_endpoint_count(topic, "subscriber", timeout=timeout)
+
+
+def _gz_topic_publisher_count(topic, timeout=1.0):
+    return _gz_topic_endpoint_count(topic, "publisher", timeout=timeout)
+
+
+def _gz_topic_endpoint_count(topic, endpoint, timeout=1.0):
+    try:
+        result = subprocess.run(
+            ["gz", "topic", "-i", "-t", topic],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=max(0.1, float(timeout)),
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return 0
+    if result.returncode != 0:
+        return 0
+    if endpoint == "publisher":
+        return _gz_topic_publisher_count_from_info(result.stdout)
+    return _gz_topic_subscriber_count_from_info(result.stdout)
+
+
+def _gz_topic_subscriber_count_from_info(text):
+    return _gz_topic_endpoint_count_from_info(
+        text,
+        header="Subscribers ",
+        empty_prefix="No subscribers",
+        other_header="Publishers ",
+        other_empty_prefix="No publishers",
+    )
+
+
+def _gz_topic_publisher_count_from_info(text):
+    return _gz_topic_endpoint_count_from_info(
+        text,
+        header="Publishers ",
+        empty_prefix="No publishers",
+        other_header="Subscribers ",
+        other_empty_prefix="No subscribers",
+    )
+
+
+def _gz_topic_endpoint_count_from_info(
+    text,
+    *,
+    header,
+    empty_prefix,
+    other_header,
+    other_empty_prefix,
+):
+    lines = [line.rstrip() for line in str(text or "").splitlines()]
+    count = 0
+    in_section = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(empty_prefix):
+            return 0
+        if stripped.startswith(header):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if not stripped:
+            continue
+        if stripped.startswith(other_header) or stripped.startswith(other_empty_prefix):
+            break
+        if "," in stripped:
+            count += 1
+    return count
+
+
+def _detachable_joint_state_from_text(text):
+    for line in str(text or "").splitlines():
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        state = _detachable_joint_state_from_payload(payload)
+        if state is not None:
+            return state
+    return None
+
+
+def _detachable_joint_state_from_payload(payload):
     if not isinstance(payload, dict):
         return None
-    if "data" in payload:
-        return bool(payload["data"])
-    if "value" in payload:
-        return bool(payload["value"])
+    data = payload.get("data")
+    if isinstance(data, str):
+        normalized = data.strip().lower()
+        if normalized in ("attached", "detached"):
+            return normalized
     return None
 
 
@@ -1908,7 +2492,11 @@ def _verify_gazebo_object_pose(case, region_name, timeout, name):
         )
 
     world_name = str(case["scene"].world["name"])
-    pose = wait_for_model_pose(world_name, model, min(float(timeout), 5.0))
+    pose, settled, settle_samples = _wait_for_settled_model_pose(
+        world_name,
+        model,
+        min(float(timeout), 5.0),
+    )
     if pose is None:
         return _task_event(
             name,
@@ -1923,13 +2511,19 @@ def _verify_gazebo_object_pose(case, region_name, timeout, name):
         pose["position"]["z"],
     )
     tolerance = float(obj.get("pose_tolerance_m", case["pass_criteria"]["position_tolerance_m"]))
-    ok = _point_in_region(point, region, tolerance)
     center = _region_center(region)
     error = _distance(point, center)
+    max_object_error = case["pass_criteria"].get("max_object_position_error_m")
+    ok = settled and (
+        error <= max_object_error + 1e-9
+        if max_object_error is not None
+        else _point_in_region(point, region, tolerance)
+    )
     detail = (
         f"model={model} target_region={target_region} "
         f"position=({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}) "
-        f"center_error={error:.3f}m tolerance={tolerance:.3f}m"
+        f"object_position_error={error:.3f}m "
+        f"tolerance={tolerance:.3f}m settled={settled}"
     )
     return _task_event(
         name,
@@ -1940,12 +2534,55 @@ def _verify_gazebo_object_pose(case, region_name, timeout, name):
             "world": world_name,
             "region": target_region,
             "position": list(point),
+            "orientation": dict(pose.get("orientation", {})),
+            "target_position": list(center),
             "region_min": list(region.min_bounds),
             "region_max": list(region.max_bounds),
             "tolerance_m": tolerance,
+            "max_object_position_error_m": max_object_error,
+            "object_position_error_m": error,
             "center_error_m": error,
+            "settled": settled,
+            "settle_samples": settle_samples,
         },
     )
+
+
+def _wait_for_settled_model_pose(
+    world_name,
+    model,
+    timeout,
+    *,
+    stable_samples=3,
+    max_delta_m=0.002,
+    sample_period_sec=0.15,
+):
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    last_pose = None
+    last_point = None
+    stable_count = 0
+    sample_count = 0
+    while time.monotonic() < deadline:
+        remaining = max(0.0, deadline - time.monotonic())
+        pose = wait_for_model_pose(world_name, model, min(0.5, max(0.1, remaining)))
+        if pose is None:
+            continue
+        sample_count += 1
+        last_pose = pose
+        point = (
+            float(pose["position"]["x"]),
+            float(pose["position"]["y"]),
+            float(pose["position"]["z"]),
+        )
+        if last_point is not None and _distance(point, last_point) <= max_delta_m:
+            stable_count += 1
+        else:
+            stable_count = 0
+        if stable_count >= stable_samples:
+            return pose, True, sample_count
+        last_point = point
+        time.sleep(min(sample_period_sec, max(0.0, deadline - time.monotonic())))
+    return last_pose, False, sample_count
 
 
 def _task_object(case):
@@ -2193,6 +2830,11 @@ def build_parser():
     validation_case_json = subparsers.add_parser("validation-case-json")
     validation_case_json.add_argument("--validation-case", required=True)
     validation_case_json.set_defaults(func=command_validation_case_json)
+
+    prepare_detachable = subparsers.add_parser("prepare-detachable-joint")
+    prepare_detachable.add_argument("--validation-case", required=True)
+    prepare_detachable.add_argument("--timeout", type=float, default=120.0)
+    prepare_detachable.set_defaults(func=command_prepare_detachable_joint)
 
     validate_case = subparsers.add_parser("validate-case")
     _add_common_args(validate_case)

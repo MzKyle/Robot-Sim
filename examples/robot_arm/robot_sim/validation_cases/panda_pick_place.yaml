@@ -7,7 +7,7 @@ launch:
   profile: panda
   mode: full
   layout: single
-  timeout_sec: 120.0
+  timeout_sec: 180.0
   sensor_overrides: ""
 
 scene:
@@ -40,6 +40,8 @@ task:
     child_link: link
     target_region: place_target
     pose_tolerance_m: 0.08
+    detachable_joint:
+      require_state: true
   gripper:
     controller: gripper_controller
     open_positions: [0.04, 0.04]
@@ -64,6 +66,7 @@ expect:
   position_tolerance_m: 0.12
   orientation_tolerance_rad: 3.14159
   max_goal_position_error_m: 0.25
+  max_object_position_error_m: 0.05
   min_tcp_clearance_m: 0.01
   max_controller_error_rad: 0.50
   required_sensor_min_hz: 1.0
@@ -80,4 +83,11 @@ artifacts:
     topic_group: all
     compression: false
     extra_topics: []
+  media:
+    enabled: true
+    source_topic: /tabletop_pick_place/director/image
+    screenshot: true
+    video: true
+    fps: 10.0
+    required: true
   reports: [md, html]

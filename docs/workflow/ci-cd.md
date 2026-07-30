@@ -7,7 +7,7 @@
 `ci.yml` 在 pull request 和 `main` push 时运行：
 
 - checkout 当前仓库源码；`gz_ros2_control` 是 `src/vendor/` 下的 overlay，不需要 Git submodule。
-- 安装 ROS 2 Humble、Gazebo Harmonic、MoveIt2 和 ros_gzharmonic。
+- 安装 ROS 2 Humble、Gazebo Harmonic、MoveIt2、ros_gzharmonic 和 `ffmpeg`。
 - 构建 12 个包。
 - 运行 `robot_sim_bringup` 与 `robot_sim_scenarios` 测试。
 - 执行 Panda/Fanuc profile lint。

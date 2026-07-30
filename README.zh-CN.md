@@ -101,11 +101,13 @@ ros2 launch robot_sim_bringup sim.launch.py sim_profile:=fanuc_m20id12l_industri
 | `industrial_obstacle_clearance` | Fanuc 工业障碍避让 |
 | `industrial_fixture_to_pallet` | fixture-to-pallet 工业运动 |
 | `industrial_planning_goal` | 工业目标点规划 smoke |
-| `panda_pick_place` | Panda 桌面 pick-place 规划 |
+| `panda_pick_place` | Panda 桌面 pick-place 执行闭环：夹爪动作、DetachableJoint attach/detach、最终物体误差验证、PNG 和 MP4 产物 |
 | `sensor_calibration` | 多视角传感器标定流程 |
 | `conveyor_sorting` | 传送带分拣流程 |
 | `weld_pre_positioning_scan_and_move` | 焊前 3D 定位与 MoveIt jog |
 | `weld_2d_lateral_correction_dry_run` | 2D 焊缝纠偏干运行 |
+
+`panda_pick_place` 的抓取依赖 Gazebo DetachableJoint 创建固定逻辑连接。由于 Gazebo DetachableJoint 默认以 attached 状态启动，`run_case` 会先执行一次 setup detach；正式抓取/放置验收再确认运行期 `attached` 和 `detached` 状态转换。夹爪开合是真实控制动作，但 attach 不依赖手指接触、摩擦力或夹持力，不代表高保真接触抓取。
 
 两个 welding case 是 legacy 集成资产，需要额外的 `ROS2_Motion_Planner` 工作区和项目内
 路径；具体边界见[开发者接入说明](docs/guide/external-modules.md)。

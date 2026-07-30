@@ -22,7 +22,15 @@ from robot_sim_bringup.robot_domain.gazebo_actions import (
     model_pose_from_pose_info,
 )
 import robot_sim_bringup.robot_domain.sim_smoke_helper as smoke_helper
-from robot_sim_bringup.run_case import CommandRunner, FAILURE, run_case, _render_html_report, _write_events
+from robot_sim_bringup.run_case import (
+    CommandRunner,
+    FAILURE,
+    run_case,
+    _render_html_report,
+    _render_markdown_report,
+    _write_effective_profile,
+    _write_events,
+)
 from robot_sim_bringup.scaffold_robot import scaffold_robot
 from robot_sim_bringup.schema_validation import validate_config_schema
 from robot_sim_bringup.sim_config_loader import load_sim_profile
@@ -71,9 +79,21 @@ def test_robot_domain_loads_profile_and_case():
 def test_panda_pick_place_uses_ordered_waypoints():
     case = load_validation_case("panda_pick_place")
 
+    media = case["artifacts"]["media"]
     assert case["moveit"]["execute"] is True
+    assert case["mode"] == "full"
     assert case["task"]["pick_region"] == "pick_grasp"
     assert case["task"]["place_region"] == "place_drop"
+    assert case["task"]["object"]["detachable_joint"]["require_state"] is True
+    assert case["pass_criteria"]["max_object_position_error_m"] == pytest.approx(0.05)
+    assert media == {
+        "enabled": True,
+        "source_topic": "/tabletop_pick_place/director/image",
+        "screenshot": True,
+        "video": True,
+        "fps": 10.0,
+        "required": True,
+    }
     assert case["task_regions"] == [
         "pick_pregrasp",
         "pick_grasp",
@@ -82,7 +102,16 @@ def test_panda_pick_place_uses_ordered_waypoints():
         "place_drop",
         "place_retreat",
     ]
-    assert len(case["task"]["joint_waypoints"]["pick_pregrasp"]) == 7
+    for region in case["task_regions"]:
+        assert len(case["task"]["joint_waypoints"][region]) == 7
+    cube = next(scene_object for scene_object in case["scene"].objects if scene_object.name == "pick_red_cube")
+    target_center = smoke_helper._region_center(case["scene"].regions["place_target"])
+    pick_center = smoke_helper._region_center(case["scene"].regions["pick_grasp"])
+    place_center = smoke_helper._region_center(case["scene"].regions["place_drop"])
+    assert cube.pose[:3] == pytest.approx((0.50, 0.0, 0.45))
+    assert target_center == pytest.approx((0.42, 0.16, 0.45))
+    assert pick_center[:2] == pytest.approx(cube.pose[:2])
+    assert place_center[:2] == pytest.approx(target_center[:2])
     actions = get_task_runner("pick_place").business_actions(case)
     assert [action["name"] for action in actions] == [
         "open_gripper",
@@ -96,6 +125,36 @@ def test_panda_pick_place_uses_ordered_waypoints():
         "detach_object",
         "open_gripper",
         "move_to_place_retreat",
+    ]
+
+
+def test_effective_profile_injects_media_image_bridge_only_for_media_cases(tmp_path):
+    case = load_validation_case("panda_pick_place")
+    effective = {
+        "profile": case["profile"],
+        "profile_file": "",
+        "profile_package": "",
+        "mode": case["mode"],
+        "layout": case["layout"],
+        "timeout": case["timeout_sec"],
+        "sensor_overrides": case["sensor_overrides"],
+    }
+
+    profile_path = _write_effective_profile(case, effective, tmp_path)
+    raw = yaml.safe_load(Path(profile_path).read_text(encoding="utf-8"))
+
+    assert "validation_media" in raw["bridges"]
+    bridge = raw["bridge_groups"]["validation_media"]
+    assert bridge["node_name"] == "validation_media_bridge"
+    assert bridge["namespace"] == ""
+    assert bridge["topics"] == [
+        {
+            "ros_topic_name": "/tabletop_pick_place/director/image",
+            "gz_topic_name": "/tabletop_pick_place/director/image",
+            "ros_type_name": "sensor_msgs/msg/Image",
+            "gz_type_name": "gz.msgs.Image",
+            "direction": "GZ_TO_ROS",
+        }
     ]
 
 
@@ -361,7 +420,7 @@ def test_pick_place_side_effects_follow_named_regions():
 
 def test_execute_fixture_task_marks_unavailable_detachable_joint_failed(monkeypatch):
     monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
-    monkeypatch.setattr(smoke_helper, "topic_exists", lambda topic, timeout: False)
+    monkeypatch.setattr(smoke_helper, "_wait_for_gz_topic_subscriber_count", lambda topic, count, timeout: False)
     case = {
         "task_type": "fixture_to_pallet",
         "name": "fixture_case",
@@ -378,6 +437,230 @@ def test_execute_fixture_task_marks_unavailable_detachable_joint_failed(monkeypa
     metrics = _passing_validation_metrics(events)
     assert _validation_passed(metrics, _pass_criteria(), 1) is False
     assert "task event failed: attach_workpiece" in metrics["failures"][0]
+
+
+@pytest.mark.parametrize(
+    ("observed_state", "expected_status", "message"),
+    [
+        ("attached", "PASS", "state=attached"),
+        (None, "FAIL", "state was not received"),
+        ("detached", "FAIL", "state mismatch"),
+    ],
+)
+def test_required_detachable_joint_state_uses_string_transition_sample(
+    monkeypatch,
+    observed_state,
+    expected_status,
+    message,
+):
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper, "_wait_for_gz_topic_subscriber_count", lambda topic, count, timeout: True)
+    monkeypatch.setattr(smoke_helper, "_wait_for_gz_topic_publisher_count", lambda topic, count, timeout: True)
+    monkeypatch.setattr(smoke_helper, "_publish_empty_and_wait_detachable_state", lambda topic, state_topic, timeout: {
+        "publish": {"ok": True, "returncode": 0, "output": ""},
+        "state": observed_state,
+        "output": "",
+    })
+    case = {
+        "name": "panda_pick_place",
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "task": {
+            "object": {
+                "model": "pick_red_cube",
+                "detachable_joint": {"require_state": True},
+            }
+        },
+    }
+
+    event = smoke_helper._gazebo_attach_object(case, 1.0)
+
+    assert event["status"] == expected_status
+    assert message in event["detail"]
+
+
+def test_detachable_joint_state_monitor_observes_required_transition(monkeypatch):
+    class Monitor:
+        ready = True
+        transport = "python-monitor"
+
+        def checkpoint(self):
+            return 3
+
+        def wait_for_transition(self, after_index, timeout):
+            assert after_index == 3
+            return "attached"
+
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper, "_wait_for_gz_topic_subscriber_count", lambda topic, count, timeout: True)
+    monkeypatch.setattr(smoke_helper, "_wait_for_gz_topic_publisher_count", lambda topic, count, timeout: True)
+    monkeypatch.setattr(smoke_helper, "publish_empty", lambda topic, timeout: {
+        "ok": True,
+        "returncode": 0,
+        "output": "",
+    })
+    monkeypatch.setattr(
+        smoke_helper,
+        "_publish_empty_and_wait_detachable_state",
+        lambda topic, state_topic, timeout: pytest.fail("per-command listener should not run"),
+    )
+    case = {
+        "name": "panda_pick_place",
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "task": {
+            "object": {
+                "model": "pick_red_cube",
+                "detachable_joint": {"require_state": True},
+            }
+        },
+    }
+
+    event = smoke_helper._gazebo_attach_object(case, 1.0, state_monitor=Monitor())
+
+    assert event["status"] == "PASS"
+    assert event["data"]["state"] == "attached"
+    assert event["data"]["state_transport"] == "python-monitor"
+
+
+def test_prepare_detachable_joint_initial_state_allows_already_detached(monkeypatch):
+    class Monitor:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(smoke_helper, "_detachable_joint_state_monitor_for_case", lambda case: Monitor())
+    monkeypatch.setattr(smoke_helper, "_gazebo_detach_object", lambda case, timeout, name, state_monitor=None: _task_event(
+        name,
+        False,
+        "Gazebo detachable joint detach state was not received on /robot_sim/case/cube/grasp/state",
+        data={"topic": "/robot_sim/case/cube/grasp/detach"},
+    ))
+    case = {
+        "name": "panda_pick_place",
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "task": {
+            "object": {
+                "model": "pick_red_cube",
+                "detachable_joint": {"require_state": True},
+            }
+        },
+    }
+
+    event = smoke_helper._prepare_detachable_joint_initial_state(case, 1.0)
+
+    assert event["status"] == "PASS"
+    assert event["name"] == "detachable_joint_prepare_detached"
+    assert event["data"]["assumed_already_detached"] is True
+
+
+def test_detachable_joint_state_uses_python_transport_before_cli(monkeypatch):
+    def python_transport(topic, state_topic, timeout):
+        return {
+            "publish": {"ok": True, "returncode": 0, "output": ""},
+            "state": "attached",
+            "output": "attached",
+            "listener_ready": True,
+            "transport": "python",
+        }
+
+    def cli_fallback(topic, state_topic, timeout):
+        raise AssertionError("CLI fallback should not run when Python transport is available")
+
+    monkeypatch.setattr(
+        smoke_helper,
+        "_publish_empty_and_wait_detachable_state_with_python_transport",
+        python_transport,
+    )
+    monkeypatch.setattr(
+        smoke_helper,
+        "_publish_empty_and_wait_detachable_state_with_cli",
+        cli_fallback,
+    )
+
+    result = smoke_helper._publish_empty_and_wait_detachable_state(
+        "/robot_sim/case/cube/grasp/attach",
+        "/robot_sim/case/cube/grasp/state",
+        timeout=2.0,
+    )
+
+    assert result["transport"] == "python"
+    assert result["state"] == "attached"
+
+
+def test_detachable_joint_state_cli_listener_is_ready_before_command_publish(monkeypatch):
+    calls = []
+    info_outputs = iter([
+        "No publishers on topic [/robot_sim/case/cube/grasp/state]\n"
+        "No subscribers on topic [/robot_sim/case/cube/grasp/state]\n",
+        "No publishers on topic [/robot_sim/case/cube/grasp/state]\n"
+        "No subscribers on topic [/robot_sim/case/cube/grasp/state]\n",
+        "No publishers on topic [/robot_sim/case/cube/grasp/state]\n"
+        "Subscribers [Address, Message Type]:\n"
+        "  tcp://127.0.0.1:12345, google.protobuf.Message\n",
+    ])
+
+    class FakeListener:
+        def communicate(self, timeout=None):
+            calls.append(("communicate", timeout))
+            return ('{"data":"attached"}\n', "")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append(("terminate",))
+
+        def kill(self):
+            calls.append(("kill",))
+
+    def fake_popen(command, **kwargs):
+        calls.append(("popen", tuple(command)))
+        return FakeListener()
+
+    def fake_run(command, **kwargs):
+        assert tuple(command) == ("gz", "topic", "-i", "-t", "/robot_sim/case/cube/grasp/state")
+        calls.append(("topic_info",))
+        return SimpleNamespace(returncode=0, stdout=next(info_outputs))
+
+    def fake_publish_empty(topic, timeout):
+        calls.append(("publish", topic))
+        return {"ok": True, "returncode": 0, "output": ""}
+
+    monkeypatch.setattr(smoke_helper.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(smoke_helper.subprocess, "run", fake_run)
+    monkeypatch.setattr(smoke_helper, "publish_empty", fake_publish_empty)
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: calls.append(("sleep", seconds)))
+
+    result = smoke_helper._publish_empty_and_wait_detachable_state_with_cli(
+        "/robot_sim/case/cube/grasp/attach",
+        "/robot_sim/case/cube/grasp/state",
+        timeout=2.0,
+    )
+
+    assert result["listener_ready"] is True
+    assert result["state"] == "attached"
+    assert calls.index(("popen", ("gz", "topic", "-e", "-n", "1", "--json-output", "-t", "/robot_sim/case/cube/grasp/state"))) < calls.index(("publish", "/robot_sim/case/cube/grasp/attach"))
+    assert calls.count(("topic_info",)) == 3
+
+
+def test_gz_topic_subscriber_count_from_info_parses_cli_output():
+    assert smoke_helper._gz_topic_subscriber_count_from_info(
+        "No publishers on topic [/state]\nNo subscribers on topic [/state]\n"
+    ) == 0
+    assert smoke_helper._gz_topic_subscriber_count_from_info(
+        "Publishers [Address, Message Type]:\n"
+        "  tcp://127.0.0.1:9999, gz.msgs.StringMsg\n"
+        "Subscribers [Address, Message Type]:\n"
+        "  tcp://127.0.0.1:1111, google.protobuf.Message\n"
+        "  tcp://127.0.0.1:2222, google.protobuf.Message\n"
+    ) == 2
+    assert smoke_helper._gz_topic_publisher_count_from_info(
+        "Publishers [Address, Message Type]:\n"
+        "  tcp://127.0.0.1:9999, gz.msgs.StringMsg\n"
+        "Subscribers [Address, Message Type]:\n"
+        "  tcp://127.0.0.1:1111, google.protobuf.Message\n"
+    ) == 1
 
 
 def test_detachable_joint_xacro_args_are_derived_from_case():
@@ -420,13 +703,16 @@ def test_model_pose_from_pose_info_accepts_missing_default_fields():
 
 def test_verify_gazebo_object_pose_uses_place_target_region(monkeypatch):
     region = SimpleNamespace(
-        min_bounds=(1.0, 0.1, 0.8),
-        max_bounds=(1.3, 0.4, 0.84),
+        min_bounds=(1.15, 0.20, 0.45),
+        max_bounds=(1.15, 0.20, 0.45),
     )
     case = {
         "task_type": "pick_place",
         "moveit": {"execute": True},
-        "pass_criteria": {"position_tolerance_m": 0.05},
+        "pass_criteria": {
+            "position_tolerance_m": 0.05,
+            "max_object_position_error_m": 0.05,
+        },
         "task": {"object": {"model": "pick_red_cube"}},
         "scene": SimpleNamespace(
             world={"name": "tabletop_pick_place"},
@@ -434,8 +720,9 @@ def test_verify_gazebo_object_pose_uses_place_target_region(monkeypatch):
         ),
     }
     monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(smoke_helper, "wait_for_model_pose", lambda world, model, timeout: {
-        "position": {"x": 1.12, "y": 0.2, "z": 0.82},
+        "position": {"x": 1.15, "y": 0.2, "z": 0.45},
         "orientation": {"w": 1.0},
     })
 
@@ -443,6 +730,66 @@ def test_verify_gazebo_object_pose_uses_place_target_region(monkeypatch):
 
     assert event["status"] == "PASS"
     assert event["data"]["region"] == "place_target"
+    assert event["data"]["settled"] is True
+    assert event["data"]["object_position_error_m"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("position", "expected_status"),
+    [
+        ((1.20, 0.20, 0.45), "PASS"),
+        ((1.201, 0.20, 0.45), "FAIL"),
+    ],
+)
+def test_verify_gazebo_object_pose_enforces_final_object_error_threshold(monkeypatch, position, expected_status):
+    region = SimpleNamespace(min_bounds=(1.15, 0.20, 0.45), max_bounds=(1.15, 0.20, 0.45))
+    case = {
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "pass_criteria": {
+            "position_tolerance_m": 0.05,
+            "max_object_position_error_m": 0.05,
+        },
+        "task": {"object": {"model": "pick_red_cube", "target_region": "place_target"}},
+        "scene": SimpleNamespace(world={"name": "tabletop_pick_place"}, regions={"place_target": region}),
+    }
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(smoke_helper, "wait_for_model_pose", lambda world, model, timeout: {
+        "position": {"x": position[0], "y": position[1], "z": position[2]},
+        "orientation": {"w": 1.0},
+    })
+
+    event = smoke_helper._verify_gazebo_object_pose(case, "place_drop", 1.0, "verify_object_pose")
+
+    assert event["status"] == expected_status
+    assert event["data"]["object_position_error_m"] == pytest.approx(abs(position[0] - 1.15))
+
+
+def test_verify_gazebo_object_pose_fails_when_object_never_settles(monkeypatch):
+    region = SimpleNamespace(min_bounds=(0.0, 0.0, 0.45), max_bounds=(0.0, 0.0, 0.45))
+    sample = {"count": 0}
+    case = {
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "pass_criteria": {"position_tolerance_m": 0.05, "max_object_position_error_m": 0.05},
+        "task": {"object": {"model": "pick_red_cube", "target_region": "place_target"}},
+        "scene": SimpleNamespace(world={"name": "tabletop_pick_place"}, regions={"place_target": region}),
+    }
+    monkeypatch.setattr(smoke_helper.shutil, "which", lambda command: "/usr/bin/gz" if command == "gz" else None)
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: None)
+    def moving_pose(world, model, timeout):
+        sample["count"] += 1
+        return {
+            "position": {"x": sample["count"] * 0.01, "y": 0.0, "z": 0.45},
+            "orientation": {"w": 1.0},
+        }
+    monkeypatch.setattr(smoke_helper, "wait_for_model_pose", moving_pose)
+
+    event = smoke_helper._verify_gazebo_object_pose(case, "place_drop", 0.01, "verify_object_pose")
+
+    assert event["status"] == "FAIL"
+    assert event["data"]["settled"] is False
 
 
 def test_validation_passed_ignores_skipped_task_events():
@@ -452,6 +799,30 @@ def test_validation_passed_ignores_skipped_task_events():
 
     assert _validation_passed(metrics, _pass_criteria(), 1) is True
     assert metrics["failures"] == []
+
+
+def test_validation_passed_distinguishes_tcp_goal_error_from_object_error():
+    criteria = _pass_criteria()
+    criteria["max_object_position_error_m"] = 0.05
+    metrics = _passing_validation_metrics([])
+    metrics.update({
+        "moveit_execute": True,
+        "goal_position_error_m": 0.09,
+        "object_position_error_m": 0.05,
+    })
+
+    assert _validation_passed(metrics, criteria, 1) is True
+    assert metrics["failures"] == []
+
+    metrics = _passing_validation_metrics([])
+    metrics.update({
+        "moveit_execute": True,
+        "goal_position_error_m": 0.09,
+        "object_position_error_m": 0.0501,
+    })
+
+    assert _validation_passed(metrics, criteria, 1) is False
+    assert "object position error 0.050 > 0.050" in metrics["failures"]
 
 
 def test_write_events_ndjson_records_steps_task_events_and_run_status(tmp_path):
@@ -504,6 +875,8 @@ def test_html_report_renders_structured_dashboard_with_relative_artifact_links(t
         "artifacts": {
             "metrics": str(tmp_path / "metrics.json"),
             "simulation_log": str(tmp_path / "logs" / "sim.launch.log"),
+            "media_screenshot": str(tmp_path / "media" / "final.png"),
+            "media_video": str(tmp_path / "media" / "pick_place.mp4"),
         },
     }
     metrics = {
@@ -511,6 +884,18 @@ def test_html_report_renders_structured_dashboard_with_relative_artifact_links(t
         "plan_success_rate": 1.0,
         "execution_time_sec": 12.345,
         "goal_position_error_m": 0.061,
+        "object_position_error_m": 0.023,
+        "final_object_pose": {
+            "position": [0.42, 0.16, 0.45],
+            "orientation": {"w": 1.0},
+        },
+        "media": {
+            "ok": True,
+            "frame_count": 12,
+            "duration_sec": 1.2,
+            "screenshot": str(tmp_path / "media" / "final.png"),
+            "video": str(tmp_path / "media" / "pick_place.mp4"),
+        },
         "max_controller_error_rad": 0.199,
         "tf_ok": True,
         "task_event_summary": {"PASS": 2, "FAIL": 0, "SKIPPED": 0},
@@ -540,6 +925,89 @@ def test_html_report_renders_structured_dashboard_with_relative_artifact_links(t
     assert "status-pass" in html
     assert 'href="metrics.json"' in html
     assert 'href="logs/sim.launch.log"' in html
+    assert "<img" in html
+    assert "<video" in html
+    assert "media/final.png" in html
+    assert "Object Error" in html
+
+    markdown = _render_markdown_report(manifest, metrics)
+    assert "Object position error" in markdown
+    assert "media/pick_place.mp4" in markdown
+
+
+def test_media_encoder_writes_decodable_png_and_h264_mp4(tmp_path):
+    from robot_sim_bringup.robot_domain.media_capture import encode_rgb_media
+
+    frames = [
+        bytes([
+            255, 0, 0, 0, 255, 0,
+            0, 0, 255, 255, 255, 255,
+        ]),
+        bytes([
+            255, 255, 0, 0, 255, 255,
+            255, 0, 255, 16, 16, 16,
+        ]),
+        bytes([
+            48, 64, 96, 96, 64, 48,
+            16, 128, 240, 240, 128, 16,
+        ]),
+    ]
+
+    result = encode_rgb_media(
+        frames,
+        width=2,
+        height=2,
+        output_dir=tmp_path,
+        fps=2.0,
+        screenshot=True,
+        video=True,
+    )
+
+    assert result["ok"] is True
+    assert result["frame_count"] == 3
+    assert Path(result["screenshot"]).exists()
+    assert Path(result["video"]).exists()
+
+    probe = smoke_helper.subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,pix_fmt,width,height",
+            "-of",
+            "default=noprint_wrappers=1",
+            result["video"],
+        ],
+        stdout=smoke_helper.subprocess.PIPE,
+        stderr=smoke_helper.subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0
+    assert "codec_name=h264" in probe.stdout
+    assert "pix_fmt=yuv420p" in probe.stdout
+
+
+def test_media_encoder_reports_no_frames_and_missing_ffmpeg(tmp_path, monkeypatch):
+    from robot_sim_bringup.robot_domain import media_capture
+
+    no_frames = media_capture.encode_rgb_media([], width=2, height=2, output_dir=tmp_path, fps=2.0)
+    assert no_frames["ok"] is False
+    assert "no camera frames" in no_frames["error"]
+
+    monkeypatch.setattr(media_capture.shutil, "which", lambda command: None)
+    no_ffmpeg = media_capture.encode_rgb_media(
+        [bytes([0, 0, 0] * 4)],
+        width=2,
+        height=2,
+        output_dir=tmp_path,
+        fps=2.0,
+    )
+    assert no_ffmpeg["ok"] is False
+    assert "ffmpeg" in no_ffmpeg["error"]
 
 
 def _passing_validation_metrics(task_events):
@@ -559,6 +1027,7 @@ def _pass_criteria():
     return {
         "require_tf_ok": True,
         "max_goal_position_error_m": 0.1,
+        "max_object_position_error_m": None,
         "min_tcp_clearance_m": 0.02,
         "max_controller_error_rad": 0.5,
     }

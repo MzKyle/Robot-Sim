@@ -144,7 +144,7 @@ ros2 run robot_sim_bringup run_case \
 | `industrial_obstacle_clearance` | `fanuc_m20id12l_industrial_cell` | `industrial_cell` | `obstacle_clearance` | MoveIt plan + execute |
 | `industrial_fixture_to_pallet` | `fanuc_m20id12l_industrial_cell` | `industrial_cell` | `fixture_to_pallet` | MoveIt plan + execute |
 | `industrial_planning_goal` | `fanuc_m20id12l_industrial_cell` | `industrial_cell` | `obstacle_clearance` | MoveIt plan + execute |
-| `panda_pick_place` | `panda` | `tabletop_pick_place` | `pick_place` | 规划验收，`execute: false` |
+| `panda_pick_place` | `panda` | `tabletop_pick_place` | `pick_place` | 6 段轨迹执行、夹爪动作、DetachableJoint attach/detach、稳定落点验证、PNG/MP4 产物 |
 | `sensor_calibration` | `panda` | `tabletop_pick_place` | `sensor_calibration` | 规划/传感器验收，`execute: false` |
 | `conveyor_sorting` | `panda` | `conveyor_sorting` | `conveyor_sorting` | 规划/业务事件验收，`execute: false` |
 | `weld_pre_positioning_scan_and_move` | `fanuc_m20id12l_industrial_cell` | `industrial_cell` | `module_validation` | 外部焊前 3D 定位 + dataset `/scan_3d`，真实图片/点云优先，缺点云时合成 |
@@ -156,7 +156,7 @@ ros2 run robot_sim_bringup run_case \
 ros2 run robot_sim_bringup run_case --case empty_motion --mode mock --no-rosbag --output-dir robot_sim_runs --timeout 120
 ros2 run robot_sim_bringup run_case --case industrial_obstacle_clearance --output-dir robot_sim_runs --timeout 120
 ros2 run robot_sim_bringup run_case --case industrial_fixture_to_pallet --output-dir robot_sim_runs --timeout 120
-ros2 run robot_sim_bringup run_case --case panda_pick_place --output-dir robot_sim_runs --timeout 120
+ros2 run robot_sim_bringup run_case --case panda_pick_place --output-dir robot_sim_runs --timeout 180
 ros2 run robot_sim_bringup run_case --case sensor_calibration --output-dir robot_sim_runs --timeout 120
 ros2 run robot_sim_bringup run_case --case conveyor_sorting --output-dir robot_sim_runs --timeout 120
 ```
@@ -182,6 +182,7 @@ ros2 run robot_sim_bringup run_case --case weld_2d_lateral_correction_dry_run --
 | `plan_success_rate` | MoveIt 多阶段目标规划成功率 |
 | `planning_time_sec` / `execution_time_sec` | 规划和执行耗时 |
 | `goal_position_error_m` | 末端或目标点误差 |
+| `object_position_error_m` | `panda_pick_place` 中方块稳定后中心相对目标中心的三维落点误差，阈值为 `0.05 m` |
 | `max_controller_error_rad` / `peak_controller_error_rad` | controller 跟踪误差 |
 | `min_tcp_clearance_m` | TCP 与障碍物的最小 clearance |
 | `moveit_error_code` | MoveIt 返回码 |
@@ -204,6 +205,10 @@ robot_sim_runs/<timestamp>_<case>_<profile>/
   validation_metrics.json
   report.md
   report.html
+  media/
+    metadata.json
+    final.png
+    pick_place.mp4
   logs/
     sim.launch.log
     profile_lint.log
@@ -217,6 +222,8 @@ robot_sim_runs/<timestamp>_<case>_<profile>/
 ```
 
 `report.md` 和 `report.html` 来自同一个报告模型。CI 推荐上传整个 run directory，而不是只上传日志。
+
+`panda_pick_place` 的抓取依赖 Gazebo DetachableJoint 创建固定逻辑连接；由于 Gazebo DetachableJoint 默认以 attached 状态启动，`run_case` 会在 smoke motion 前先执行 setup detach，正式抓取/放置验收再确认运行期 `attached` / `detached` 状态。夹爪开合是真实控制动作，但 attach 不依赖手指接触、摩擦力或夹持力，不代表高保真接触抓取。报告中 `goal_position_error_m` 表示最终 TCP 相对 `place_retreat` 的误差，`object_position_error_m` 表示方块稳定后的目标落点误差。
 
 ## Gazebo Plugin 检查
 

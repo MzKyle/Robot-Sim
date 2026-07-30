@@ -310,6 +310,32 @@ workspace:
     max: [1.45, 0.55, 1.00]
 
 objects:
+  - name: tabletop_director_camera
+    type: model
+    static: true
+    pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    tags: [camera, artifact_camera, visual_marker]
+    links:
+      - name: director_camera_link
+        pose: [-1.55, -1.30, 1.28, 0.0, 0.56, 0.72]
+        sensors:
+          - name: director_camera
+            type: camera
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            always_on: true
+            update_rate: 15
+            visualize: false
+            topic: /tabletop_pick_place/director/image
+            camera:
+              horizontal_fov: 1.047
+              image:
+                width: 1280
+                height: 720
+                format: R8G8B8
+              clip:
+                near: 0.05
+                far: 12.0
+
   - name: robot_floor_mount
     type: model
     static: true
@@ -633,8 +659,8 @@ objects:
               emissive: [0.00, 0.02, 0.07, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.35}}
           - name: front_target_border
-            pose: [0.0, -0.075, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.20, 0.014, 0.010]}
+            pose: [0.0, -0.053, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.16, 0.014, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -642,8 +668,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: rear_target_border
-            pose: [0.0, 0.075, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.20, 0.014, 0.010]}
+            pose: [0.0, 0.053, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.16, 0.014, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -651,8 +677,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: left_target_border
-            pose: [-0.095, 0.0, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.014, 0.14, 0.010]}
+            pose: [-0.073, 0.0, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.014, 0.12, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -660,8 +686,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: right_target_border
-            pose: [0.095, 0.0, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.014, 0.14, 0.010]}
+            pose: [0.073, 0.0, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.014, 0.12, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -839,8 +865,8 @@ regions:
   place_target:
     frame: world
     bounds:
-      min: [0.29, 0.04, 0.46]
-      max: [0.55, 0.28, 0.46]
+      min: ["${place_target_x}", "${place_target_y}", 0.45]
+      max: ["${place_target_x}", "${place_target_y}", 0.45]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_pregrasp:
     frame: world

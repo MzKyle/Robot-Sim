@@ -89,6 +89,7 @@ def load_validation_case(
     expect = _required_mapping(raw, "expect", path)
     artifacts = _required_mapping(raw, "artifacts", path)
     rosbag = _required_mapping(artifacts, "rosbag", path)
+    max_object_position_error = expect.get("max_object_position_error_m")
 
     case = {
         "name": name,
@@ -124,6 +125,11 @@ def load_validation_case(
             "max_goal_position_error_m": float(
                 expect.get("max_goal_position_error_m", 0.20)
             ),
+            "max_object_position_error_m": (
+                float(max_object_position_error)
+                if max_object_position_error is not None
+                else None
+            ),
             "min_tcp_clearance_m": float(expect.get("min_tcp_clearance_m", 0.02)),
             "max_controller_error_rad": float(
                 expect.get("max_controller_error_rad", 0.50)
@@ -151,6 +157,7 @@ def load_validation_case(
                 "compression": bool(rosbag.get("compression", False)),
                 "extra_topics": [str(topic) for topic in rosbag.get("extra_topics", [])],
             },
+            "media": _normalize_media_artifacts(artifacts.get("media", {})),
             "reports": [str(report) for report in artifacts.get("reports", ["md", "html"])],
         },
         "module": dict(raw.get("module", {})),
@@ -183,6 +190,18 @@ def load_validation_case(
         "module": dict(expect.get("module", {})),
     }
     return case
+
+
+def _normalize_media_artifacts(raw: Any) -> dict[str, Any]:
+    media = raw if isinstance(raw, Mapping) else {}
+    return {
+        "enabled": bool(media.get("enabled", False)),
+        "source_topic": str(media.get("source_topic", "")),
+        "screenshot": bool(media.get("screenshot", True)),
+        "video": bool(media.get("video", True)),
+        "fps": float(media.get("fps", 10.0)),
+        "required": bool(media.get("required", False)),
+    }
 
 
 def resolve_validation_case_path(name_or_path: str | Path, case_package: str = "") -> Path:

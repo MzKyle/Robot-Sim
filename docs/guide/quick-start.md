@@ -94,6 +94,8 @@ robot_sim_runs/<UTC timestamp>_<case>_<profile>/
 | `manifest.json` | 本次运行的 case、profile、scene、命令、git commit、开始/结束时间和产物路径 |
 | `logs/sim.launch.log` | mock/Gazebo、controller、MoveIt、bridge 等启动日志 |
 | `effective_case.yaml` | 应用 CLI 覆盖和 scene 参数后的最终 case |
+| `media/final.png` | `panda_pick_place` 的最终导演机位截图 |
+| `media/pick_place.mp4` | `panda_pick_place` 的完整夹取演示视频 |
 | `rosbag/metadata.yaml` | rosbag 元数据；传入 `--no-rosbag` 时不会生成 |
 
 ## 5. 跑工业用例
@@ -105,16 +107,18 @@ ros2 run robot_sim_bringup run_case \
   --case panda_pick_place \
   --output-dir robot_sim_runs \
   --no-rosbag \
-  --timeout 120
+  --timeout 180
 ```
 
 这个用例会启动 Gazebo、Panda 控制链、传感器、MoveIt smoke 检查，并执行完整业务流程：
 
 - 6 段 pick/place 轨迹；
 - 夹爪打开、闭合、释放；
-- Gazebo DetachableJoint attach/detach；
-- 物体最终位姿验证；
-- `report.html`、`metrics.json`、`events.ndjson` 和日志产物。
+- Gazebo DetachableJoint attach/detach，并确认 `attached` / `detached` 状态；
+- 物体稳定后的最终落点验证，`object_position_error_m <= 0.05 m`；
+- `report.html`、`metrics.json`、`events.ndjson`、`media/final.png`、`media/pick_place.mp4` 和日志产物。
+
+注意：这个抓取闭环依赖 Gazebo DetachableJoint 创建固定的逻辑连接。由于 Gazebo DetachableJoint 默认以 attached 状态启动，`run_case` 会在 smoke motion 前先执行 setup detach；正式抓取/放置验收再确认运行期 `attached` / `detached` 状态。夹爪开合是真实控制动作，但 attach 不依赖手指接触、摩擦力或夹持力，不代表高保真接触抓取。
 
 通过后打开最新报告：
 
@@ -123,7 +127,7 @@ latest_run="$(ls -td robot_sim_runs/*_panda_pick_place_panda | head -1)"
 xdg-open "${latest_run}/report.html"
 ```
 
-报告首页会显示通过/失败状态、关键指标卡片、运行步骤、业务动作、任务事件、传感器频率和 artifact 链接。
+报告首页会显示通过/失败状态、关键指标卡片、运行步骤、业务动作、任务事件、传感器频率、最终截图、演示视频和 artifact 链接。
 
 也可以继续跑工业场景用例：
 
