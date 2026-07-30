@@ -38,6 +38,12 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_typed_models test/test_typed_models.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
   )
+  ament_add_pytest_test(test_gazebo_object_interaction test/test_gazebo_object_interaction.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
+  )
+  ament_add_pytest_test(test_validation_pipeline test/test_validation_pipeline.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
+  )
 endif()
 
 ament_package()
