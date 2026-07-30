@@ -12,6 +12,7 @@ from robot_sim_scenarios.schema_validation import validate_config_schema as vali
 
 from robot_sim_bringup.common.registry import resolve_profile_path
 from robot_sim_bringup.common.schema_validation import SCHEMA_VERSION, validate_config_schema
+from robot_sim_bringup.robot_domain.models import SimProfile
 
 
 SIM_MODES_SCHEMA_VERSION = 1
@@ -45,6 +46,40 @@ def load_sim_mode(mode_name):
 
 
 def load_sim_profile(
+    profile_name="panda",
+    profile_file="",
+    profile_package="",
+    require_moveit=False,
+    include_optional_moveit=False,
+):
+    return load_sim_profile_model(
+        profile_name=profile_name,
+        profile_file=profile_file,
+        profile_package=profile_package,
+        require_moveit=require_moveit,
+        include_optional_moveit=include_optional_moveit,
+    ).to_legacy_dict()
+
+
+def load_sim_profile_model(
+    profile_name="panda",
+    profile_file="",
+    profile_package="",
+    require_moveit=False,
+    include_optional_moveit=False,
+) -> SimProfile:
+    return SimProfile.from_mapping(
+        _load_sim_profile_mapping(
+            profile_name=profile_name,
+            profile_file=profile_file,
+            profile_package=profile_package,
+            require_moveit=require_moveit,
+            include_optional_moveit=include_optional_moveit,
+        )
+    )
+
+
+def _load_sim_profile_mapping(
     profile_name="panda",
     profile_file="",
     profile_package="",

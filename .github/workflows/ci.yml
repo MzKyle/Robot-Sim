@@ -20,6 +20,7 @@ env:
     gz_ros2_control
     robot_sim_description
     robot_sim_control
+    robot_sim_config
     robot_sim_scenarios
     robot_sim_moveit_config
     robot_sim_sensor_camera
@@ -101,7 +102,7 @@ jobs:
         run: |
           source "/opt/ros/${ROS_DISTRO}/setup.bash"
           source install/setup.bash
-          colcon test --packages-select robot_sim_bringup robot_sim_scenarios \
+          colcon test --packages-select robot_sim_config robot_sim_bringup robot_sim_scenarios \
             --event-handlers console_direct+
           colcon test-result --verbose
 

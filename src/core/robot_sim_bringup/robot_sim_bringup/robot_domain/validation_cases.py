@@ -10,6 +10,7 @@ from robot_sim_scenarios import load_scene
 from robot_sim_bringup.common.registry import resolve_scene_path
 from robot_sim_bringup.common.registry import resolve_validation_case_path as registry_case_path
 from robot_sim_bringup.common.schema_validation import validate_config_schema
+from robot_sim_bringup.robot_domain.models import ValidationCase
 DEFAULT_EXCLUDE_TAGS = {
     "ground",
     "robot_mount",
@@ -31,6 +32,44 @@ TASK_REGION_REQUIREMENTS = {
 
 
 def load_validation_case(
+    name_or_path: str | Path,
+    case_package: str = "",
+    scene_override: str = "",
+    scene_package: str = "",
+    scene_variant: str = "",
+    scene_parameters: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return load_validation_case_model(
+        name_or_path,
+        case_package=case_package,
+        scene_override=scene_override,
+        scene_package=scene_package,
+        scene_variant=scene_variant,
+        scene_parameters=scene_parameters,
+    ).to_legacy_dict()
+
+
+def load_validation_case_model(
+    name_or_path: str | Path,
+    case_package: str = "",
+    scene_override: str = "",
+    scene_package: str = "",
+    scene_variant: str = "",
+    scene_parameters: Mapping[str, Any] | None = None,
+) -> ValidationCase:
+    return ValidationCase.from_mapping(
+        _load_validation_case_mapping(
+            name_or_path,
+            case_package=case_package,
+            scene_override=scene_override,
+            scene_package=scene_package,
+            scene_variant=scene_variant,
+            scene_parameters=scene_parameters,
+        )
+    )
+
+
+def _load_validation_case_mapping(
     name_or_path: str | Path,
     case_package: str = "",
     scene_override: str = "",

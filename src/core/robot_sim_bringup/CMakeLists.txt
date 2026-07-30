@@ -33,7 +33,10 @@ install(PROGRAMS
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_validation_cases test/test_validation_cases.py
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
+  )
+  ament_add_pytest_test(test_typed_models test/test_typed_models.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
   )
 endif()
 
