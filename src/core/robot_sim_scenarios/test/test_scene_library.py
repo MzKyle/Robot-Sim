@@ -50,6 +50,7 @@ def test_tabletop_pick_place_loads_objects_and_regions():
     object_names = {scene_object.name for scene_object in scene.objects}
     assert "robot_floor_mount" in object_names
     assert "work_table" in object_names
+    assert "pick_place_fixture" in object_names
     assert "pick_red_cube" in object_names
     assert "pick_green_cylinder" in object_names
     assert "place_target_area" in object_names
@@ -59,7 +60,7 @@ def test_tabletop_pick_place_loads_objects_and_regions():
     assert scene.robot_mount_pose == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     assert scene.workspace.frame == "world"
     assert scene.workspace.min_bounds == (0.20, -0.55, 0.30)
-    assert scene.workspace.max_bounds == (1.35, 0.55, 1.00)
+    assert scene.workspace.max_bounds == (1.45, 0.55, 1.00)
     assert {
         "pick_spawn",
         "pick_approach",
@@ -100,6 +101,7 @@ def test_build_world_creates_parseable_sdf(tmp_path):
     assert "ground_plane" in model_names
     assert "robot_floor_mount" in model_names
     assert "work_table" in model_names
+    assert "pick_place_fixture" in model_names
     assert "pick_red_cube" in model_names
     assert "place_target_area" in model_names
     assert "parts_tray" in model_names
@@ -136,9 +138,26 @@ def test_tabletop_pick_place_has_polished_visual_layers(tmp_path):
     assert table is not None
     table_collision = table.find(".//collision[@name='tabletop_lowpoly_collision']/geometry/box/size")
     table_visual = table.find(".//visual[@name='graphite_tabletop_visual']/geometry/box/size")
-    assert table.findtext("pose") == "1.18 0.0 0.36 0.0 0.0 0.0"
+    assert table.findtext("pose") == "1.48 0.0 0.36 0.0 0.0 0.0"
     assert table_collision.text == "1.3 1.2 0.08"
     assert table_visual.text == "1.32 1.22 0.076"
+
+    fixture = world.find("./model[@name='pick_place_fixture']")
+    assert fixture is not None
+    assert fixture.findtext("pose") == "0.46 0.08 0.36 0.0 0.0 0.0"
+    assert fixture.find(".//collision[@name='pick_pad_collision']/geometry/box/size").text == "0.18 0.16 0.08"
+    assert fixture.find(".//collision[@name='place_pad_collision']/geometry/box/size").text == "0.16 0.14 0.08"
+
+    # Keep the split staging pads clear of both the Panda shoulder envelope and
+    # the decorative main table while leaving pick/place points aligned with
+    # the Panda validation waypoints.
+    table_x = float(table.findtext("pose").split()[0])
+    fixture_x = float(fixture.findtext("pose").split()[0])
+    table_left_edge_min_x = table_x - 0.68 - 0.045 / 2.0
+    fixture_right_lip_max_x = fixture_x + 0.04 + 0.20 / 2.0
+    fixture_left_lip_min_x = fixture_x - 0.04 - 0.18 / 2.0
+    assert table_left_edge_min_x - fixture_right_lip_max_x > 0.17
+    assert fixture_left_lip_min_x > 0.32
 
     mount = world.find("./model[@name='robot_floor_mount']")
     assert mount is not None
@@ -156,7 +175,14 @@ def test_tabletop_pick_place_has_polished_visual_layers(tmp_path):
     assert tray_mesh.findtext("scale") == "0.56 0.36 0.055"
     assert tray_visual.find("material/pbr/metal").findtext("metalness") == "0.65"
 
-    target_visuals = world.find("./model[@name='place_target_area']").findall(".//visual")
+    target = world.find("./model[@name='place_target_area']")
+    assert target.find(".//visual[@name='translucent_fill']/geometry/box/size").text == "0.16 0.12 0.006"
+    assert target.find(".//visual[@name='front_target_border']/geometry/box/size").text == "0.2 0.014 0.01"
+
+    pick_zone = world.find("./model[@name='pick_zone_marker']")
+    assert pick_zone.find(".//visual/geometry/box/size").text == "0.16 0.14 0.006"
+
+    target_visuals = target.findall(".//visual")
     assert {visual.attrib["name"] for visual in target_visuals} >= {
         "translucent_fill",
         "front_target_border",

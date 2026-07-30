@@ -12,7 +12,7 @@ parameters:
     default: 0
   place_target_x:
     type: number
-    default: 0.72
+    default: 0.42
   place_target_y:
     type: number
     default: 0.16
@@ -26,7 +26,7 @@ variants:
   shifted_target:
     description: Moves the place target inside the tabletop workspace.
     parameters:
-      place_target_x: 0.78
+      place_target_x: 0.48
       place_target_y: 0.10
 
 generators:
@@ -307,7 +307,7 @@ workspace:
   frame: world
   bounds:
     min: [0.20, -0.55, 0.30]
-    max: [1.35, 0.55, 1.00]
+    max: [1.45, 0.55, 1.00]
 
 objects:
   - name: robot_floor_mount
@@ -379,7 +379,7 @@ objects:
   - name: work_table
     type: model
     static: true
-    pose: [1.18, 0.0, 0.36, 0.0, 0.0, 0.0]
+    pose: [1.48, 0.0, 0.36, 0.0, 0.0, 0.0]
     tags: [table, support_surface]
     links:
       - name: table_link
@@ -469,12 +469,93 @@ objects:
               specular: [0.20, 0.20, 0.20, 1.0]
               pbr: {metal: {metalness: 0.55, roughness: 0.42}}
 
+  - name: pick_place_fixture
+    type: model
+    static: true
+    collision: true
+    visual_only: false
+    pose: [0.46, 0.08, 0.36, 0.0, 0.0, 0.0]
+    tags: [fixture, support_surface, workpiece_staging]
+    links:
+      - name: fixture_link
+        pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        collisions:
+          - name: pick_pad_collision
+            pose: [0.04, -0.08, 0.0, 0.0, 0.0, 0.0]
+            geometry:
+              type: box
+              size: [0.18, 0.16, 0.08]
+          - name: place_pad_collision
+            pose: [-0.04, 0.08, 0.0, 0.0, 0.0, 0.0]
+            geometry:
+              type: box
+              size: [0.16, 0.14, 0.08]
+        visuals:
+          - name: pick_pad_visual
+            pose: [0.04, -0.08, 0.004, 0.0, 0.0, 0.0]
+            geometry:
+              type: box
+              size: [0.19, 0.17, 0.072]
+            material:
+              ambient: [0.12, 0.13, 0.14, 1.0]
+              diffuse: [0.19, 0.20, 0.21, 1.0]
+              specular: [0.20, 0.20, 0.20, 1.0]
+              pbr:
+                metal:
+                  metalness: 0.20
+                  roughness: 0.52
+          - name: place_pad_visual
+            pose: [-0.04, 0.08, 0.004, 0.0, 0.0, 0.0]
+            geometry:
+              type: box
+              size: [0.17, 0.15, 0.072]
+            material:
+              ambient: [0.12, 0.13, 0.14, 1.0]
+              diffuse: [0.19, 0.20, 0.21, 1.0]
+              specular: [0.20, 0.20, 0.20, 1.0]
+              pbr:
+                metal:
+                  metalness: 0.20
+                  roughness: 0.52
+          - name: pick_pad_front_lip
+            pose: [0.04, -0.178, 0.032, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.20, 0.018, 0.035]}
+            material:
+              ambient: [0.05, 0.06, 0.07, 1.0]
+              diffuse: [0.08, 0.09, 0.10, 1.0]
+              specular: [0.18, 0.18, 0.18, 1.0]
+              pbr: {metal: {metalness: 0.45, roughness: 0.42}}
+          - name: pick_pad_rear_lip
+            pose: [0.04, 0.018, 0.032, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.20, 0.018, 0.035]}
+            material:
+              ambient: [0.05, 0.06, 0.07, 1.0]
+              diffuse: [0.08, 0.09, 0.10, 1.0]
+              specular: [0.18, 0.18, 0.18, 1.0]
+              pbr: {metal: {metalness: 0.45, roughness: 0.42}}
+          - name: place_pad_front_lip
+            pose: [-0.04, -0.006, 0.032, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.18, 0.016, 0.035]}
+            material:
+              ambient: [0.05, 0.06, 0.07, 1.0]
+              diffuse: [0.08, 0.09, 0.10, 1.0]
+              specular: [0.18, 0.18, 0.18, 1.0]
+              pbr: {metal: {metalness: 0.45, roughness: 0.42}}
+          - name: place_pad_rear_lip
+            pose: [-0.04, 0.166, 0.032, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.18, 0.016, 0.035]}
+            material:
+              ambient: [0.05, 0.06, 0.07, 1.0]
+              diffuse: [0.08, 0.09, 0.10, 1.0]
+              specular: [0.18, 0.18, 0.18, 1.0]
+              pbr: {metal: {metalness: 0.45, roughness: 0.42}}
+
   - name: pick_red_cube
     type: model
     static: false
     collision: true
     visual_only: false
-    pose: [0.72, 0.00, 0.45, 0.0, 0.0, 0.0]
+    pose: [0.50, 0.00, 0.45, 0.0, 0.0, 0.0]
     collision_geometry:
       type: box
       size: [0.10, 0.10, 0.10]
@@ -544,7 +625,7 @@ objects:
         visuals:
           - name: translucent_fill
             pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.34, 0.26, 0.006]}
+            geometry: {type: box, size: [0.16, 0.12, 0.006]}
             material:
               ambient: [0.03, 0.18, 0.58, 0.42]
               diffuse: [0.04, 0.32, 0.95, 0.42]
@@ -552,8 +633,8 @@ objects:
               emissive: [0.00, 0.02, 0.07, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.35}}
           - name: front_target_border
-            pose: [0.0, -0.145, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.38, 0.018, 0.010]}
+            pose: [0.0, -0.075, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.20, 0.014, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -561,8 +642,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: rear_target_border
-            pose: [0.0, 0.145, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.38, 0.018, 0.010]}
+            pose: [0.0, 0.075, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.20, 0.014, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -570,8 +651,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: left_target_border
-            pose: [-0.185, 0.0, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.018, 0.28, 0.010]}
+            pose: [-0.095, 0.0, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.014, 0.14, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -579,8 +660,8 @@ objects:
               emissive: [0.00, 0.04, 0.14, 1.0]
               pbr: {metal: {metalness: 0.0, roughness: 0.28}}
           - name: right_target_border
-            pose: [0.185, 0.0, 0.005, 0.0, 0.0, 0.0]
-            geometry: {type: box, size: [0.018, 0.28, 0.010]}
+            pose: [0.095, 0.0, 0.005, 0.0, 0.0, 0.0]
+            geometry: {type: box, size: [0.014, 0.14, 0.010]}
             material:
               ambient: [0.02, 0.18, 0.90, 1.0]
               diffuse: [0.02, 0.45, 1.00, 1.0]
@@ -623,10 +704,10 @@ objects:
     static: true
     collision: false
     visual_only: true
-    pose: [0.72, 0.0, 0.404, 0.0, 0.0, 0.0]
+    pose: [0.50, 0.0, 0.404, 0.0, 0.0, 0.0]
     visual_geometry:
       type: box
-      size: [0.22, 0.18, 0.006]
+      size: [0.16, 0.14, 0.006]
     material:
       ambient: [0.86, 0.46, 0.02, 0.34]
       diffuse: [1.00, 0.60, 0.06, 0.34]
@@ -728,72 +809,72 @@ regions:
   pick_spawn:
     frame: world
     bounds:
-      min: [0.66, -0.06, 0.45]
-      max: [0.78, 0.06, 0.45]
+      min: [0.44, -0.06, 0.45]
+      max: [0.56, 0.06, 0.45]
     orientation_rpy: [0.0, 0.0, 0.0]
   pick_pregrasp:
     frame: world
     bounds:
-      min: [0.72, 0.00, 0.65]
-      max: [0.72, 0.00, 0.65]
+      min: [0.50, 0.00, 0.65]
+      max: [0.50, 0.00, 0.65]
     orientation_rpy: [0.0, 0.0, 0.0]
   pick_grasp:
     frame: world
     bounds:
-      min: [0.72, 0.00, 0.65]
-      max: [0.72, 0.00, 0.65]
+      min: [0.50, 0.00, 0.65]
+      max: [0.50, 0.00, 0.65]
     orientation_rpy: [0.0, 0.0, 0.0]
   pick_lift:
     frame: world
     bounds:
-      min: [0.69, 0.09, 0.68]
-      max: [0.69, 0.09, 0.68]
+      min: [0.47, 0.09, 0.68]
+      max: [0.47, 0.09, 0.68]
     orientation_rpy: [0.0, 0.0, 0.0]
   pick_approach:
     frame: world
     bounds:
-      min: [0.72, 0.00, 0.65]
-      max: [0.72, 0.00, 0.65]
+      min: [0.50, 0.00, 0.65]
+      max: [0.50, 0.00, 0.65]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_target:
     frame: world
     bounds:
-      min: [0.59, 0.04, 0.46]
-      max: [0.85, 0.28, 0.46]
+      min: [0.29, 0.04, 0.46]
+      max: [0.55, 0.28, 0.46]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_pregrasp:
     frame: world
     bounds:
-      min: [0.72, 0.16, 0.70]
-      max: [0.72, 0.16, 0.70]
+      min: [0.42, 0.16, 0.70]
+      max: [0.42, 0.16, 0.70]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_drop:
     frame: world
     bounds:
-      min: [0.72, 0.16, 0.70]
-      max: [0.72, 0.16, 0.70]
+      min: [0.42, 0.16, 0.70]
+      max: [0.42, 0.16, 0.70]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_retreat:
     frame: world
     bounds:
-      min: [0.78, 0.09, 0.66]
-      max: [0.78, 0.09, 0.66]
+      min: [0.48, 0.09, 0.66]
+      max: [0.48, 0.09, 0.66]
     orientation_rpy: [0.0, 0.0, 0.0]
   place_approach:
     frame: world
     bounds:
-      min: [0.72, 0.16, 0.70]
-      max: [0.72, 0.16, 0.70]
+      min: [0.42, 0.16, 0.70]
+      max: [0.42, 0.16, 0.70]
     orientation_rpy: [0.0, 0.0, 0.0]
   random_tabletop:
     frame: world
     bounds:
-      min: [0.78, -0.32, 0.44]
-      max: [1.28, 0.35, 0.44]
+      min: [0.88, -0.32, 0.44]
+      max: [1.38, 0.35, 0.44]
     orientation_rpy: [0.0, 0.0, 0.0]
   calibration_mid:
     frame: world
     bounds:
-      min: [0.67, 0.08, 0.68]
-      max: [0.67, 0.08, 0.68]
+      min: [0.45, 0.08, 0.68]
+      max: [0.45, 0.08, 0.68]
     orientation_rpy: [0.0, 0.0, 0.0]
