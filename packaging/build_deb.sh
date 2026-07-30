@@ -45,6 +45,7 @@ PACKAGES=(
     gz_ros2_control
     robot_sim_description
     robot_sim_control
+    robot_sim_config
     robot_sim_scenarios
     robot_sim_moveit_config
     robot_sim_sensor_camera
