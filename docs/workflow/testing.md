@@ -128,11 +128,14 @@ ros2 run robot_sim_bringup run_case \
 5. 执行 profile lint。
 6. 渲染 URDF 到 `robot.urdf` 并运行 `check_urdf`。
 7. 启动 `sim.launch.py`，日志写入 `logs/sim.launch.log`。
-8. 等待 Gazebo spawn、joint state、controller active、trajectory action、sensor topic 和 TF。
-9. 按 `task.type` 分发 task runner，并执行 MoveIt/planning scene/业务事件验收。
-10. 按 case 配置录 rosbag。
-11. 汇总 `metrics.json`、`validation_metrics.json`、`report.md`、`report.html`。
-12. 清理仿真进程；如果传入 `--keep-sim`，则保留进程用于人工检查。
+8. 等待 Gazebo spawn；对 `detachable_joint.require_state=true` 的 case，先执行 setup detach，让 Gazebo DetachableJoint 从默认 attached 状态进入正式验收前的 detached 状态。
+9. 等待 joint state、controller active、trajectory action、sensor topic 和 TF，并执行 MoveIt smoke。
+10. 如果 case 启用 media，在业务 validation 前启动导演相机录制。
+11. 按 `task.type` 分发 task runner，并执行 MoveIt/planning scene/业务事件验收。
+12. 完成物体稳定/落点验证后停止媒体录制，生成 `media/final.png` 和 `media/pick_place.mp4`。
+13. 按 case 配置录 rosbag。
+14. 汇总 `metrics.json`、`validation_metrics.json`、`report.md`、`report.html`。
+15. 清理仿真进程；如果传入 `--keep-sim`，则保留进程用于人工检查。
 
 失败时流程会尽量继续写出 manifest、metrics、report 和日志路径，方便定位第一个失败步骤。
 

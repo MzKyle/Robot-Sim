@@ -523,12 +523,29 @@ def test_detachable_joint_state_monitor_observes_required_transition(monkeypatch
     assert event["data"]["state_transport"] == "python-monitor"
 
 
+def test_detachable_joint_state_monitor_marks_ready_after_observed_state():
+    condition = smoke_helper.threading.Condition()
+    monitor = smoke_helper._DetachableJointStateMonitor(
+        "/robot_sim/case/cube/grasp/state",
+        condition,
+        ["attached"],
+        False,
+        transport="cli-monitor",
+    )
+
+    state = monitor.wait_for_transition(0, timeout=0.1)
+
+    assert state == "attached"
+    assert monitor.ready is True
+
+
 def test_prepare_detachable_joint_initial_state_allows_already_detached(monkeypatch):
     class Monitor:
         def close(self):
             pass
 
     monkeypatch.setattr(smoke_helper, "_detachable_joint_state_monitor_for_case", lambda case: Monitor())
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(smoke_helper, "_gazebo_detach_object", lambda case, timeout, name, state_monitor=None: _task_event(
         name,
         False,
@@ -552,6 +569,57 @@ def test_prepare_detachable_joint_initial_state_allows_already_detached(monkeypa
     assert event["status"] == "PASS"
     assert event["name"] == "detachable_joint_prepare_detached"
     assert event["data"]["assumed_already_detached"] is True
+
+
+def test_prepare_detachable_joint_initial_state_retries_until_detached(monkeypatch):
+    class Monitor:
+        def close(self):
+            pass
+
+    events = [
+        _task_event(
+            "detachable_joint_prepare_detached",
+            False,
+            "Gazebo detachable joint detach state was not received on /robot_sim/case/cube/grasp/state",
+        ),
+        _task_event(
+            "detachable_joint_prepare_detached",
+            False,
+            "Gazebo detachable joint detach state was not received on /robot_sim/case/cube/grasp/state",
+        ),
+        _task_event(
+            "detachable_joint_prepare_detached",
+            True,
+            "Gazebo detachable joint detach command published for model=pick_red_cube; state=detached",
+            data={"state": "detached"},
+        ),
+    ]
+    calls = []
+
+    def detach(case, timeout, name, state_monitor=None):
+        calls.append(name)
+        return events.pop(0)
+
+    monkeypatch.setattr(smoke_helper, "_detachable_joint_state_monitor_for_case", lambda case: Monitor())
+    monkeypatch.setattr(smoke_helper, "_gazebo_detach_object", detach)
+    monkeypatch.setattr(smoke_helper.time, "sleep", lambda seconds: None)
+    case = {
+        "name": "panda_pick_place",
+        "task_type": "pick_place",
+        "moveit": {"execute": True},
+        "task": {
+            "object": {
+                "model": "pick_red_cube",
+                "detachable_joint": {"require_state": True},
+            }
+        },
+    }
+
+    event = smoke_helper._prepare_detachable_joint_initial_state(case, 1.0)
+
+    assert event["status"] == "PASS"
+    assert event["data"]["state"] == "detached"
+    assert len(calls) == 3
 
 
 def test_detachable_joint_state_uses_python_transport_before_cli(monkeypatch):

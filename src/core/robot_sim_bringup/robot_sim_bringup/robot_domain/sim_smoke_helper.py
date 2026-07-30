@@ -1932,19 +1932,28 @@ def _prepare_detachable_joint_initial_state(case, timeout):
             "detachable_joint.require_state=false; initial detach not required",
         )
     monitor = _detachable_joint_state_monitor_for_case(case)
+    event = None
     try:
-        event = _gazebo_detach_object(
-            case,
-            timeout,
-            "detachable_joint_prepare_detached",
-            state_monitor=monitor,
-        )
+        for attempt in range(3):
+            event = _gazebo_detach_object(
+                case,
+                timeout,
+                "detachable_joint_prepare_detached",
+                state_monitor=monitor,
+            )
+            if _task_event_status(event) != "FAIL":
+                return event
+            if not _detachable_joint_state_was_not_received(event):
+                return event
+            if attempt < 2:
+                time.sleep(0.5)
     finally:
         if monitor is not None:
             monitor.close()
     if (
-        _task_event_status(event) == "FAIL"
-        and "state was not received" in str(event.get("detail", ""))
+        event is not None
+        and _task_event_status(event) == "FAIL"
+        and _detachable_joint_state_was_not_received(event)
     ):
         data = dict(event.get("data", {}))
         data["assumed_already_detached"] = True
@@ -1955,6 +1964,10 @@ def _prepare_detachable_joint_initial_state(case, timeout):
             data=data,
         )
     return event
+
+
+def _detachable_joint_state_was_not_received(event):
+    return "state was not received" in str((event or {}).get("detail", ""))
 
 
 class _DetachableJointStateMonitor:
@@ -2087,6 +2100,7 @@ class _DetachableJointStateMonitor:
                 if remaining <= 0:
                     return None
                 self._condition.wait(timeout=remaining)
+            self.ready = True
             return self._states[int(after_index)]
 
     def close(self):
