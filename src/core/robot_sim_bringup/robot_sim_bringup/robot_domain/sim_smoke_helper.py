@@ -16,6 +16,10 @@ from xml.etree import ElementTree as ET
 import yaml
 
 from robot_sim_bringup.robot_domain.sim_config_loader import load_sim_mode, load_sim_profile
+from robot_sim_bringup.robot_domain.gazebo_object_interaction import (
+    GazeboObjectInteraction,
+    ProductionGazeboObjectAdapter,
+)
 from robot_sim_bringup.robot_domain.gazebo_actions import (
     detachable_joint_topics,
     publish_empty,
@@ -861,7 +865,12 @@ def command_validation_case_json(args):
 
 def command_prepare_detachable_joint(args):
     case = load_validation_case(args.validation_case)
-    event = _prepare_detachable_joint_initial_state(case, args.timeout)
+    with GazeboObjectInteraction(
+        case,
+        ProductionGazeboObjectAdapter(),
+        args.timeout,
+    ) as interaction:
+        event = interaction.prepare_initial_state().to_mapping()
     print(json.dumps(event, indent=2, sort_keys=True))
     if _task_event_status(event) == "FAIL":
         raise RuntimeError(event.get("detail", "DetachableJoint preparation failed"))
@@ -982,7 +991,11 @@ def _run_validation_case(args):
         controller_state_callback,
         10,
     )
-    detachable_state_monitor = None
+    object_interaction = GazeboObjectInteraction(
+        case,
+        ProductionGazeboObjectAdapter(),
+        args.timeout,
+    )
 
     try:
         if not action_client.wait_for_server(timeout_sec=args.timeout):
@@ -998,7 +1011,7 @@ def _run_validation_case(args):
             )
 
         phase_results = []
-        detachable_state_monitor = _detachable_joint_state_monitor_for_case(case)
+        object_interaction.__enter__()
         task_events = _task_before_phases(node, context, case, args.timeout)
         for index, (region_name, target_pose) in enumerate(target_poses):
             task_events.extend(_task_before_phase(node, context, case, index, region_name, args.timeout))
@@ -1049,7 +1062,7 @@ def _run_validation_case(args):
                 index,
                 region_name,
                 args.timeout,
-                detachable_state_monitor,
+                object_interaction,
             ))
         settled_controller_error = _settled_controller_error(node, controller_state)
 
@@ -1118,8 +1131,7 @@ def _run_validation_case(args):
         metrics["passed"] = _validation_passed(metrics, criteria, MoveItErrorCodes.SUCCESS)
         return metrics
     finally:
-        if detachable_state_monitor is not None:
-            detachable_state_monitor.close()
+        object_interaction.close()
         node.destroy_subscription(controller_sub)
         action_client.destroy()
         node.destroy_node()
@@ -1653,7 +1665,7 @@ def _task_before_phase(node, context, case, index, region_name, timeout):
     return []
 
 
-def _task_after_phase(node, context, case, index, region_name, timeout, detachable_state_monitor=None):
+def _task_after_phase(node, context, case, index, region_name, timeout, object_interaction=None):
     task_type = case["task_type"]
     last_index = len(case.get("task_regions", [])) - 1
     events = []
@@ -1665,13 +1677,20 @@ def _task_after_phase(node, context, case, index, region_name, timeout, detachab
             ))
         else:
             events.append(_send_gripper(node, context, case, "close", timeout))
-        events.append(_gazebo_attach_object(case, timeout, state_monitor=detachable_state_monitor))
-    if task_type == "pick_place" and _is_pick_place_place_phase(case, index, region_name):
-        events.append(_gazebo_detach_object(
+        events.append(_interaction_event(
             case,
             timeout,
-            "detach_object",
-            state_monitor=detachable_state_monitor,
+            object_interaction,
+            "attach",
+            name="attach_object",
+        ))
+    if task_type == "pick_place" and _is_pick_place_place_phase(case, index, region_name):
+        events.append(_interaction_event(
+            case,
+            timeout,
+            object_interaction,
+            "detach",
+            name="detach_object",
         ))
         if _is_plan_only_case(case):
             events.append(_task_skipped(
@@ -1680,22 +1699,38 @@ def _task_after_phase(node, context, case, index, region_name, timeout, detachab
             ))
         else:
             events.append(_send_gripper(node, context, case, "open", timeout))
-        events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_object_pose"))
-    if task_type == "fixture_to_pallet" and index == 0:
-        events.append(_gazebo_attach_object(
+        events.append(_interaction_event(
             case,
             timeout,
-            "attach_workpiece",
-            state_monitor=detachable_state_monitor,
+            object_interaction,
+            "verify_pose",
+            region_name=region_name,
+            name="verify_object_pose",
+        ))
+    if task_type == "fixture_to_pallet" and index == 0:
+        events.append(_interaction_event(
+            case,
+            timeout,
+            object_interaction,
+            "attach",
+            name="attach_workpiece",
         ))
     if task_type == "fixture_to_pallet" and index == last_index:
-        events.append(_gazebo_detach_object(
+        events.append(_interaction_event(
             case,
             timeout,
-            "detach_workpiece",
-            state_monitor=detachable_state_monitor,
+            object_interaction,
+            "detach",
+            name="detach_workpiece",
         ))
-        events.append(_verify_gazebo_object_pose(case, region_name, timeout, "verify_gazebo_pose"))
+        events.append(_interaction_event(
+            case,
+            timeout,
+            object_interaction,
+            "verify_pose",
+            region_name=region_name,
+            name="verify_gazebo_pose",
+        ))
     if task_type == "sensor_calibration":
         events.append(_task_action_not_implemented(
             case,
@@ -1709,6 +1744,36 @@ def _task_after_phase(node, context, case, index, region_name, timeout, detachab
             f"sorted-bin pose verification for target region '{region_name}' is not implemented",
         ))
     return events
+
+
+def _interaction_event(
+    case,
+    timeout,
+    interaction,
+    operation,
+    *,
+    name,
+    region_name="",
+):
+    owns_interaction = interaction is None
+    active = interaction or GazeboObjectInteraction(
+        case,
+        ProductionGazeboObjectAdapter(),
+        timeout,
+    )
+    try:
+        if owns_interaction:
+            active.__enter__()
+        if operation == "attach":
+            event = active.attach(name=name)
+        elif operation == "detach":
+            event = active.detach(name=name)
+        else:
+            event = active.verify_pose(region_name, name=name)
+        return event.to_mapping()
+    finally:
+        if owns_interaction:
+            active.close()
 
 
 def _send_gripper(node, context, case, state, timeout):
