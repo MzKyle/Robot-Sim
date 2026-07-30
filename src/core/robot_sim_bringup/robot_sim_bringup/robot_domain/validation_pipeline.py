@@ -1,6 +1,5 @@
-import argparse
 from datetime import datetime, timezone
-import html
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -21,11 +20,12 @@ from robot_sim_bringup.robot_domain.models import (
     RunManifest,
     RunMetrics,
     RunResult,
+    ValidationCase,
     ValidationRequest,
 )
 from robot_sim_bringup.robot_domain.reporting import ReportModel
 from robot_sim_bringup.robot_domain.task_runners import get_task_runner
-from robot_sim_bringup.robot_domain.validation_cases import load_validation_case
+from robot_sim_bringup.robot_domain.validation_cases import load_validation_case_model
 
 
 SUCCESS = 0
@@ -156,6 +156,81 @@ class ScriptedProcessAdapter:
         process.returncode = 0
 
 
+@dataclass
+class RunContext:
+    """Mutable lifecycle state with typed artifact models at its seam."""
+
+    case: ValidationCase
+    run_dir: Path
+    logs_dir: Path
+    rosbag_dir: Path
+    effective: Mapping[str, Any]
+    manifest: RunManifest
+    metrics: RunMetrics
+    manifest_data: dict[str, Any]
+    metrics_data: dict[str, Any]
+    sim_process: Any = None
+    bag_process: Any = None
+    media_process: Any = None
+
+    @classmethod
+    def create(
+        cls,
+        case: ValidationCase,
+        effective: Mapping[str, Any],
+        args: Any,
+        run_dir: Path,
+        logs_dir: Path,
+        rosbag_dir: Path,
+    ) -> "RunContext":
+        case_mapping = case.to_legacy_dict()
+        manifest = RunManifest.from_mapping(
+            _initial_manifest(case_mapping, effective, args, run_dir)
+        )
+        metrics = RunMetrics(
+            case_name=case.name,
+            profile=str(effective["profile"]),
+            mode=str(effective["mode"]),
+            scene=case.scene.name,
+            values={
+                "artifacts": {
+                    "run_dir": str(run_dir),
+                    "logs_dir": str(logs_dir),
+                    "rosbag_dir": str(rosbag_dir),
+                },
+                "adapter_health": [],
+                "module_services": [],
+                "module_topics": [],
+                "module_events": [],
+                "module_failures": [],
+                "adapter_data_sources": [],
+            },
+        )
+        return cls(
+            case=case,
+            run_dir=run_dir,
+            logs_dir=logs_dir,
+            rosbag_dir=rosbag_dir,
+            effective=effective,
+            manifest=manifest,
+            metrics=metrics,
+            manifest_data=manifest.to_mapping(),
+            metrics_data=metrics.to_mapping(),
+        )
+
+    def result(self, exit_code: int, error: str = "") -> RunResult:
+        self.manifest = RunManifest.from_mapping(self.manifest_data)
+        self.metrics = RunMetrics.from_mapping(self.metrics_data)
+        return RunResult(
+            exit_code=exit_code,
+            passed=self.metrics.passed,
+            run_dir=self.run_dir,
+            manifest=self.manifest,
+            metrics=self.metrics,
+            error=error,
+        )
+
+
 class ValidationPipeline:
     """Own the complete acceptance lifecycle and return one typed result."""
 
@@ -215,7 +290,7 @@ def _execute_validation(args, runner):
         )
 
     scene_parameters = _parse_scene_params(args.scene_param)
-    case = load_validation_case(
+    case_model = load_validation_case_model(
         args.case,
         case_package=args.case_package,
         scene_override=args.scene,
@@ -223,6 +298,7 @@ def _execute_validation(args, runner):
         scene_variant=args.scene_variant,
         scene_parameters=scene_parameters,
     )
+    case = case_model.to_legacy_dict()
     effective = _effective_launch(case, args)
     run_dir = _create_run_dir(args.output_dir, case["name"], effective["profile"])
     logs_dir = run_dir / "logs"
@@ -230,31 +306,18 @@ def _execute_validation(args, runner):
     rosbag_dir = run_dir / "rosbag"
     effective_case_file = _write_effective_case(case, effective, run_dir)
     effective["case_file"] = str(effective_case_file)
-    effective["profile_file"] = str(_write_effective_profile(case, effective, run_dir))
+    effective["profile_file"] = str(write_effective_profile(case, effective, run_dir))
 
-    manifest = _initial_manifest(case, effective, args, run_dir)
-    metrics = {
-        "case_name": case["name"],
-        "profile": effective["profile"],
-        "mode": effective["mode"],
-        "scene": case["scene"].name,
-        "passed": False,
-        "steps": [],
-        "artifacts": {
-            "run_dir": str(run_dir),
-            "logs_dir": str(logs_dir),
-            "rosbag_dir": str(rosbag_dir),
-        },
-        "adapter_health": [],
-        "module_services": [],
-        "module_topics": [],
-        "module_events": [],
-        "module_failures": [],
-        "adapter_data_sources": [],
-    }
-    sim_process = None
-    bag_process = None
-    media_process = None
+    context = RunContext.create(
+        case_model,
+        effective,
+        args,
+        run_dir,
+        logs_dir,
+        rosbag_dir,
+    )
+    manifest = context.manifest_data
+    metrics = context.metrics_data
     exit_code = FAILURE
     error = ""
 
@@ -281,7 +344,11 @@ def _execute_validation(args, runner):
         _run_step(metrics, runner, "render_urdf", helper + ["render-urdf", *common_args, "--output", str(urdf_path)], logs_dir / "render_urdf.log", timeout=60.0)
         _run_step(metrics, runner, "validate_urdf", ["check_urdf", str(urdf_path)], logs_dir / "check_urdf.log", timeout=30.0)
 
-        sim_process = _start_simulation(runner, effective, logs_dir / "sim.launch.log")
+        context.sim_process = _start_simulation(
+            runner,
+            effective,
+            logs_dir / "sim.launch.log",
+        )
         _record_manual_step(metrics, "simulation_start", True, "simulation process started", logs_dir / "sim.launch.log")
 
         if profile_summary.get("use_gazebo", False):
@@ -289,7 +356,7 @@ def _execute_validation(args, runner):
                 metrics,
                 profile_summary["spawn_name"],
                 effective["timeout"],
-                sim_process,
+                context.sim_process,
                 logs_dir / "gazebo_spawn.log",
             )
         else:
@@ -319,7 +386,7 @@ def _execute_validation(args, runner):
         _run_step(metrics, runner, "moveit_plan_execute", helper + ["moveit", *common_args, "--timeout", str(effective["timeout"])], logs_dir / "moveit.log", timeout=step_timeout)
 
         if _media_enabled(case):
-            media_process = _start_media_capture(
+            context.media_process = _start_media_capture(
                 runner,
                 case,
                 run_dir,
@@ -332,7 +399,7 @@ def _execute_validation(args, runner):
         validation_metrics_path = run_dir / "validation_metrics.json"
         task_runner = get_task_runner(case["task_type"])
         metrics["task_type"] = case["task_type"]
-        metrics["business_actions"] = task_runner.business_actions(case)
+        metrics["business_actions"] = task_runner.business_actions(case_model)
         validation_timeout = effective["timeout"] * max(len(case.get("task_regions", [])), 1) + 45.0
         try:
             _run_step(
@@ -359,15 +426,15 @@ def _execute_validation(args, runner):
             metrics.update(_validation_metrics_summary(validation_metrics))
             metrics["validation"] = validation_metrics
 
-        if media_process is not None:
+        if context.media_process is not None:
             time.sleep(0.5)
             media_metadata = _stop_media_capture(
                 runner,
-                media_process,
+                context.media_process,
                 case,
                 run_dir,
             )
-            media_process = None
+            context.media_process = None
             metrics["media"] = media_metadata
             _record_media_artifacts(metrics, media_metadata)
             _record_manual_step(
@@ -380,7 +447,7 @@ def _execute_validation(args, runner):
             _assert_required_media(case, media_metadata)
 
         if case["artifacts"]["rosbag"]["enabled"] and not args.no_rosbag:
-            bag_process = _record_rosbag(
+            context.bag_process = _record_rosbag(
                 runner,
                 case,
                 effective,
@@ -403,14 +470,15 @@ def _execute_validation(args, runner):
         error = str(exc)
         print(f"ERROR: {exc}", file=sys.stderr)
     finally:
-        if media_process is not None:
+        if context.media_process is not None:
             time.sleep(0.5)
             media_metadata = _stop_media_capture(
                 runner,
-                media_process,
+                context.media_process,
                 case,
                 run_dir,
             )
+            context.media_process = None
             metrics["media"] = media_metadata
             _record_media_artifacts(metrics, media_metadata)
             _record_manual_step(
@@ -420,29 +488,24 @@ def _execute_validation(args, runner):
                 _media_step_message(media_metadata),
                 logs_dir / "media_capture.log",
             )
-        if bag_process is not None:
-            runner.terminate(bag_process, signal.SIGINT)
-        if sim_process is not None and not args.keep_sim:
-            runner.terminate(sim_process, signal.SIGINT)
+        if context.bag_process is not None:
+            runner.terminate(context.bag_process, signal.SIGINT)
+            context.bag_process = None
+        if context.sim_process is not None and not args.keep_sim:
+            runner.terminate(context.sim_process, signal.SIGINT)
+            context.sim_process = None
 
         manifest["finished_at"] = _utc_now()
         manifest["passed"] = metrics.get("passed", False)
         manifest["exit_code"] = exit_code
-        _write_events(run_dir, manifest, metrics)
+        write_events(run_dir, manifest, metrics)
         manifest["artifacts"] = _artifact_manifest(run_dir)
         _write_json(run_dir / "metrics.json", metrics)
         _write_json(run_dir / "manifest.json", manifest)
         _write_reports(run_dir, manifest, metrics)
         print(f"Artifacts: {run_dir}")
 
-    return RunResult(
-        exit_code=exit_code,
-        passed=bool(metrics.get("passed", False)),
-        run_dir=run_dir,
-        manifest=RunManifest.from_mapping(manifest),
-        metrics=RunMetrics.from_mapping(metrics),
-        error=error,
-    )
+    return context.result(exit_code, error)
 
 
 def _effective_launch(case, args):
@@ -511,7 +574,7 @@ def _write_effective_case(case, effective, run_dir):
     return path
 
 
-def _write_effective_profile(case, effective, run_dir):
+def write_effective_profile(case, effective, run_dir):
     profile_path = resolve_profile_path(
         effective["profile"],
         effective.get("profile_file", ""),
@@ -1001,565 +1064,6 @@ def _write_reports(run_dir, manifest, metrics):
     (run_dir / "report.html").write_text(report.render_html(), encoding="utf-8")
 
 
-def _render_markdown_report(manifest, metrics):
-    return ReportModel.from_run(manifest, metrics).render_markdown()
-
-    # Legacy implementation retained temporarily for compatibility comparison.
-    status = "PASS" if metrics.get("passed") else "FAIL"
-    lines = [
-        f"# robot_sim Validation Report: {manifest['case']['name']}",
-        "",
-        f"- Status: **{status}**",
-        f"- Profile: `{manifest['launch']['profile']}`",
-        f"- Mode: `{manifest['launch']['mode']}`",
-        f"- Scene: `{manifest['scene']['name']}`",
-        f"- Task: `{manifest.get('task', {}).get('type', metrics.get('task_type', ''))}`",
-        f"- Started: `{manifest.get('started_at')}`",
-        f"- Finished: `{manifest.get('finished_at')}`",
-        f"- Run directory: `{manifest['run_dir']}`",
-        "",
-    ]
-    if metrics.get("error"):
-        lines.extend(["## Failure", "", metrics["error"], ""])
-
-    lines.extend([
-        "## Steps",
-        "",
-        "| Step | Status | Duration | Log |",
-        "| --- | --- | ---: | --- |",
-    ])
-    for step in metrics.get("steps", []):
-        step_status = step.get("status") or _step_status(step.get("passed"))
-        duration = step.get("duration_sec")
-        duration_text = f"{duration:.2f}s" if isinstance(duration, (int, float)) else ""
-        lines.append(f"| {step['name']} | {step_status} | {duration_text} | `{step.get('log', '')}` |")
-
-    lines.extend([
-        "",
-        "## Business Actions",
-        "",
-        "| Action | Type | Detail |",
-        "| --- | --- | --- |",
-    ])
-    for action in metrics.get("business_actions", []):
-        detail = ", ".join(
-            f"{key}={value}"
-            for key, value in action.items()
-            if key not in ("name", "type")
-        )
-        lines.append(f"| {action.get('name', '')} | {action.get('type', '')} | `{detail}` |")
-
-    lines.extend([
-        "",
-        "## Task Events",
-        "",
-        "| Event | Status | Detail |",
-        "| --- | --- | --- |",
-    ])
-    for event in metrics.get("task_events", []):
-        lines.append(
-            f"| {event.get('name', '')} | {_event_status(event)} | `{event.get('detail', '')}` |"
-        )
-
-    if _has_module_metrics(metrics):
-        lines.extend([
-            "",
-            "## External Module",
-            "",
-        ])
-        failures = metrics.get("module_failures", [])
-        lines.append(f"- Module failures: `{len(failures)}`")
-        for failure in failures:
-            lines.append(f"  - `{failure}`")
-        lines.extend([
-            "",
-            "| Adapter | Type | Status | Log |",
-            "| --- | --- | --- | --- |",
-        ])
-        for adapter in metrics.get("adapter_health", []):
-            lines.append(
-                f"| {adapter.get('name', '')} | {adapter.get('type', '')} | {adapter.get('status', '')} | `{adapter.get('log', '')}` |"
-            )
-        if metrics.get("adapter_data_sources"):
-            lines.extend([
-                "",
-                "| Adapter Data Source | Policy | Frame | Image | Point Cloud |",
-                "| --- | --- | --- | --- | --- |",
-            ])
-            for source in metrics.get("adapter_data_sources", []):
-                for frame in source.get("frames", []):
-                    point_cloud = _point_cloud_report_text(frame)
-                    lines.append(
-                        f"| {source.get('adapter', '')} | {source.get('frame_policy', '')} | "
-                        f"{frame.get('data_source', '')} | `{frame.get('image_path', '')}` | `{point_cloud}` |"
-                    )
-        lines.extend([
-            "",
-            "| Service/Action | Type | OK | Duration |",
-            "| --- | --- | --- | ---: |",
-        ])
-        for service in metrics.get("module_services", []):
-            duration = service.get("duration_sec")
-            duration_text = f"{duration:.2f}s" if isinstance(duration, (int, float)) else ""
-            lines.append(
-                f"| {service.get('name') or service.get('service', '')} | {service.get('service_type', '')} | {service.get('ok', '')} | {duration_text} |"
-            )
-        lines.extend([
-            "",
-            "| Topic | Type | Count | OK |",
-            "| --- | --- | ---: | --- |",
-        ])
-        for topic in metrics.get("module_topics", []):
-            lines.append(
-                f"| `{topic.get('name', '')}` | `{topic.get('type', '')}` | {topic.get('count', '')} | {topic.get('ok', '')} |"
-            )
-        lines.extend([
-            "",
-            "| Event | Type | OK |",
-            "| --- | --- | --- |",
-        ])
-        for event in metrics.get("module_events", []):
-            lines.append(
-                f"| {event.get('name', '')} | {event.get('type', '')} | {event.get('ok', '')} |"
-            )
-
-    lines.extend([
-        "",
-        "## Metrics",
-        "",
-        f"- MoveIt plan success rate: `{metrics.get('plan_success_rate', '')}`",
-        f"- Planning time: `{metrics.get('planning_time_sec', '')}` sec",
-        f"- Execution time: `{metrics.get('execution_time_sec', '')}` sec",
-        f"- Goal position error: `{metrics.get('goal_position_error_m', '')}` m",
-        f"- Object position error: `{metrics.get('object_position_error_m', '')}` m",
-        f"- Final object pose: `{metrics.get('final_object_pose', {})}`",
-        f"- Minimum TCP clearance: `{metrics.get('min_tcp_clearance_m', '')}` m",
-        f"- Max controller error: `{metrics.get('max_controller_error_rad', '')}` rad",
-        f"- TF OK: `{metrics.get('tf_ok', '')}`",
-        f"- MoveIt error code: `{metrics.get('moveit_error_code', '')}`",
-        "",
-        "## Sensor Hz",
-        "",
-        "| Topic | Hz | Samples | OK |",
-        "| --- | ---: | ---: | --- |",
-    ])
-    for topic, values in sorted(metrics.get("sensor_hz", {}).items()):
-        lines.append(
-            f"| `{topic}` | {values.get('hz', 0.0):.2f} | {values.get('samples', '')} | {values.get('ok', False)} |"
-        )
-
-    lines.extend([
-        "",
-        "## Artifacts",
-        "",
-        f"- Manifest: `{manifest['artifacts'].get('manifest', '')}`",
-        f"- Metrics: `{manifest['artifacts'].get('metrics', '')}`",
-        f"- Effective case: `{manifest['artifacts'].get('effective_case', '')}`",
-        f"- Effective profile: `{manifest['artifacts'].get('effective_profile', '')}`",
-        f"- Rosbag: `{manifest['artifacts'].get('rosbag', '')}`",
-        f"- Media metadata: `{manifest['artifacts'].get('media_metadata', '')}`",
-        f"- Final PNG: `{manifest['artifacts'].get('media_screenshot', '')}`",
-        f"- Pick-place MP4: `{manifest['artifacts'].get('media_video', '')}`",
-        f"- Simulation log: `{manifest['artifacts'].get('simulation_log', '')}`",
-        "",
-    ])
-    return "\n".join(lines)
-
-
-def _render_html_report(manifest, metrics):
-    return ReportModel.from_run(manifest, metrics).render_html()
-
-    # Legacy implementation retained temporarily for compatibility comparison.
-    status = "PASS" if metrics.get("passed") else "FAIL"
-    run_dir = Path(manifest.get("run_dir", ""))
-    title = f"robot_sim Validation Report · {manifest.get('case', {}).get('name', '')}"
-    cards = [
-        ("Plan Success", _format_percent(metrics.get("plan_success_rate"))),
-        ("Execution", _format_duration(metrics.get("execution_time_sec"))),
-        ("Goal Error", _format_number(metrics.get("goal_position_error_m"), "m")),
-        ("Object Error", _format_number(metrics.get("object_position_error_m"), "m")),
-        ("Controller Error", _format_number(metrics.get("max_controller_error_rad"), "rad")),
-        ("TF", "OK" if metrics.get("tf_ok") else ("FAIL" if metrics.get("tf_ok") is False else "n/a")),
-        ("Task Events", _task_event_summary_text(metrics.get("task_event_summary", {}))),
-    ]
-    return "\n".join([
-        "<!doctype html>",
-        "<html lang=\"zh-CN\">",
-        "<head>",
-        "  <meta charset=\"utf-8\">",
-        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-        f"  <title>{html.escape(title)}</title>",
-        "  <style>",
-        _report_css(),
-        "  </style>",
-        "</head>",
-        "<body>",
-        "  <main class=\"report-shell\">",
-        "    <section class=\"hero\">",
-        "      <div>",
-        "        <p class=\"eyebrow\">robot_sim validation report</p>",
-        f"        <h1>{html.escape(manifest.get('case', {}).get('name', 'unknown'))}</h1>",
-        f"        <p class=\"subtitle\">{html.escape(manifest.get('case', {}).get('description', '') or 'Simulation validation run')}</p>",
-        "      </div>",
-        f"      <div class=\"status-badge {_status_class(status)}\">{status}</div>",
-        "    </section>",
-        "    <section class=\"meta-grid\">",
-        _definition_card("Profile", manifest.get("launch", {}).get("profile", "")),
-        _definition_card("Mode", manifest.get("launch", {}).get("mode", "")),
-        _definition_card("Scene", manifest.get("scene", {}).get("name", "")),
-        _definition_card("Task", manifest.get("task", {}).get("type", metrics.get("task_type", ""))),
-        _definition_card("Started", manifest.get("started_at", "")),
-        _definition_card("Finished", manifest.get("finished_at", "")),
-        "    </section>",
-        _failure_html(metrics),
-        "    <section class=\"metric-grid\">",
-        *[_metric_card(label, value) for label, value in cards],
-        "    </section>",
-        _steps_html(metrics, run_dir),
-        _phases_html(metrics),
-        _business_actions_html(metrics),
-        _task_events_html(metrics),
-        _sensor_html(metrics),
-        _media_html(manifest, metrics, run_dir),
-        _artifacts_html(manifest, run_dir),
-        "  </main>",
-        "</body>",
-        "</html>",
-        "",
-    ])
-
-
-def _report_css():
-    return """
-    :root {
-      color-scheme: light;
-      --bg: #f4f7fb;
-      --panel: #ffffff;
-      --panel-soft: #f8fafc;
-      --text: #122033;
-      --muted: #637089;
-      --line: #dbe3ee;
-      --pass: #0f8a5f;
-      --pass-bg: #dff8ed;
-      --fail: #bf2f2f;
-      --fail-bg: #ffe4e4;
-      --skip: #8a6515;
-      --skip-bg: #fff2c6;
-      --accent: #2457d6;
-      --shadow: 0 18px 48px rgba(24, 39, 75, 0.10);
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background:
-        radial-gradient(circle at 12% 0%, rgba(36, 87, 214, 0.14), transparent 28rem),
-        linear-gradient(180deg, #f8fbff 0%, var(--bg) 100%);
-      color: var(--text);
-      font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .report-shell { width: min(1180px, calc(100% - 40px)); margin: 32px auto 56px; }
-    .hero {
-      display: flex; justify-content: space-between; gap: 24px; align-items: center;
-      padding: 32px; border-radius: 28px; background: linear-gradient(135deg, #17213b, #244fbf);
-      color: #fff; box-shadow: var(--shadow);
-    }
-    .eyebrow { margin: 0 0 8px; text-transform: uppercase; letter-spacing: 0.12em; font-size: 12px; opacity: 0.76; }
-    h1 { margin: 0; font-size: clamp(28px, 4vw, 46px); line-height: 1.05; }
-    h2 { margin: 0 0 16px; font-size: 20px; }
-    .subtitle { margin: 12px 0 0; max-width: 720px; color: rgba(255,255,255,0.78); }
-    .status-badge { border-radius: 999px; padding: 12px 18px; font-weight: 800; letter-spacing: 0.08em; }
-    .status-pass { background: var(--pass-bg); color: var(--pass); }
-    .status-fail { background: var(--fail-bg); color: var(--fail); }
-    .status-skipped { background: var(--skip-bg); color: var(--skip); }
-    .meta-grid, .metric-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-top: 18px;
-    }
-    .card, .section {
-      background: rgba(255,255,255,0.92); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 8px 28px rgba(24,39,75,0.06);
-    }
-    .card { padding: 16px; }
-    .label { margin: 0 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; }
-    .value { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
-    .metric-value { font-size: 24px; line-height: 1.1; }
-    .section { margin-top: 18px; padding: 22px; overflow: hidden; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; background: var(--panel-soft); }
-    tr:last-child td { border-bottom: 0; }
-    code { background: #eef3fb; border-radius: 7px; padding: 2px 6px; }
-    .pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 800; }
-    .muted { color: var(--muted); }
-    .failure { border-color: rgba(191,47,47,0.35); background: var(--fail-bg); }
-    .detail { max-width: 520px; overflow-wrap: anywhere; }
-    .media-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-    .media-preview { width: 100%; max-height: 560px; object-fit: contain; border-radius: 14px; border: 1px solid var(--line); background: #0b1020; }
-    @media (max-width: 720px) {
-      .hero { align-items: flex-start; flex-direction: column; padding: 24px; }
-      .section { padding: 16px; }
-      table { display: block; overflow-x: auto; }
-    }
-    """
-
-
-def _definition_card(label, value):
-    return (
-        "      <article class=\"card\">"
-        f"<p class=\"label\">{html.escape(str(label))}</p>"
-        f"<p class=\"value\">{html.escape(str(value))}</p>"
-        "</article>"
-    )
-
-
-def _metric_card(label, value):
-    return (
-        "      <article class=\"card\">"
-        f"<p class=\"label\">{html.escape(str(label))}</p>"
-        f"<p class=\"value metric-value\">{html.escape(str(value))}</p>"
-        "</article>"
-    )
-
-
-def _failure_html(metrics):
-    failures = list(metrics.get("validation_failures", []) or [])
-    if metrics.get("error"):
-        failures.insert(0, str(metrics["error"]))
-    if not failures:
-        return ""
-    rows = "".join(f"<li>{html.escape(str(failure))}</li>" for failure in failures)
-    return f"<section class=\"section failure\"><h2>Failure</h2><ul>{rows}</ul></section>"
-
-
-def _steps_html(metrics, run_dir):
-    rows = []
-    for step in metrics.get("steps", []):
-        status = str(step.get("status") or _step_status(step.get("passed"))).upper()
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(step.get('name', '')))}</td>"
-            f"<td>{_status_pill(status)}</td>"
-            f"<td>{html.escape(_format_duration(step.get('duration_sec')))}</td>"
-            f"<td>{_artifact_link(step.get('log', ''), run_dir)}</td>"
-            "</tr>"
-        )
-    return _table_section("Run Steps", ["Step", "Status", "Duration", "Log"], rows)
-
-
-def _phases_html(metrics):
-    rows = []
-    for index, phase in enumerate(metrics.get("phases", []), start=1):
-        status = "PASS" if phase.get("success") else "FAIL"
-        target = phase.get("target_pose", [])
-        target_text = ", ".join(_format_float(value) for value in target[:3]) if target else ""
-        actual = phase.get("actual_tcp_position") or []
-        actual_text = ", ".join(_format_float(value) for value in actual[:3]) if actual else ""
-        rows.append(
-            "<tr>"
-            f"<td>{index}</td>"
-            f"<td>{html.escape(str(phase.get('region') or phase.get('name') or ''))}</td>"
-            f"<td>{_status_pill(status)}</td>"
-            f"<td>{html.escape(str(phase.get('execution_mode') or 'moveit_pose_goal'))}</td>"
-            f"<td>{html.escape(_format_duration(phase.get('execution_time_sec')))}</td>"
-            f"<td><code>{html.escape(target_text)}</code></td>"
-            f"<td><code>{html.escape(actual_text)}</code></td>"
-            f"<td>{html.escape(_format_number(phase.get('waypoint_position_error_m'), 'm'))}</td>"
-            "</tr>"
-        )
-    return _table_section(
-        "Validation Phases",
-        ["#", "Region", "Status", "Mode", "Duration", "Target xyz", "Actual TCP xyz", "Waypoint Error"],
-        rows,
-    )
-
-
-def _business_actions_html(metrics):
-    rows = []
-    for action in metrics.get("business_actions", []):
-        detail = ", ".join(
-            f"{key}={value}"
-            for key, value in action.items()
-            if key not in ("name", "type")
-        )
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(action.get('name', '')))}</td>"
-            f"<td>{html.escape(str(action.get('type', '')))}</td>"
-            f"<td class=\"detail\"><code>{html.escape(detail)}</code></td>"
-            "</tr>"
-        )
-    return _table_section("Business Actions", ["Action", "Type", "Detail"], rows)
-
-
-def _task_events_html(metrics):
-    rows = []
-    for event in metrics.get("task_events", []):
-        status = _event_status(event)
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(event.get('name', '')))}</td>"
-            f"<td>{_status_pill(status)}</td>"
-            f"<td class=\"detail\">{html.escape(str(event.get('detail', '')))}</td>"
-            "</tr>"
-        )
-    return _table_section("Task Events", ["Event", "Status", "Detail"], rows)
-
-
-def _sensor_html(metrics):
-    rows = []
-    for topic, values in sorted(metrics.get("sensor_hz", {}).items()):
-        rows.append(
-            "<tr>"
-            f"<td><code>{html.escape(str(topic))}</code></td>"
-            f"<td>{html.escape(_format_number(values.get('hz'), 'Hz'))}</td>"
-            f"<td>{html.escape(str(values.get('samples', '')))}</td>"
-            f"<td>{_status_pill('PASS' if values.get('ok') else 'FAIL')}</td>"
-            "</tr>"
-        )
-    return _table_section("Sensor Hz", ["Topic", "Hz", "Samples", "Status"], rows)
-
-
-def _media_html(manifest, metrics, run_dir):
-    media = metrics.get("media", {})
-    artifacts = manifest.get("artifacts", {})
-    screenshot = media.get("screenshot") or artifacts.get("media_screenshot", "")
-    video = media.get("video") or artifacts.get("media_video", "")
-    if not screenshot and not video and not media:
-        return ""
-    summary = (
-        f"Frames: {html.escape(str(media.get('frame_count', '')))} · "
-        f"Duration: {html.escape(_format_duration(media.get('duration_sec')))} · "
-        f"Status: {html.escape('OK' if media.get('ok') else 'FAIL')}"
-    )
-    items = [f"<p class=\"muted\">{summary}</p>", "<div class=\"media-grid\">"]
-    if screenshot:
-        href = _relative_artifact_href(screenshot, run_dir)
-        items.append(
-            f"<img class=\"media-preview\" src=\"{html.escape(href, quote=True)}\" alt=\"Final validation frame\">"
-        )
-    if video:
-        href = _relative_artifact_href(video, run_dir)
-        items.append(
-            f"<video class=\"media-preview\" controls src=\"{html.escape(href, quote=True)}\"></video>"
-        )
-    items.append("</div>")
-    return "<section class=\"section\"><h2>Media</h2>" + "".join(items) + "</section>"
-
-
-def _artifacts_html(manifest, run_dir):
-    artifacts = manifest.get("artifacts", {})
-    rows = []
-    labels = {
-        "manifest": "Manifest",
-        "metrics": "Metrics",
-        "events": "Events",
-        "effective_case": "Effective Case",
-        "effective_profile": "Effective Profile",
-        "report_md": "Markdown Report",
-        "robot_urdf": "Robot URDF",
-        "simulation_log": "Simulation Log",
-        "rosbag": "Rosbag",
-        "media_metadata": "Media Metadata",
-        "media_screenshot": "Final PNG",
-        "media_video": "Pick-place MP4",
-    }
-    for key, label in labels.items():
-        value = artifacts.get(key, "")
-        if not value:
-            continue
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(label)}</td>"
-            f"<td>{_artifact_link(value, run_dir)}</td>"
-            "</tr>"
-        )
-    return _table_section("Artifacts", ["Artifact", "Path"], rows)
-
-
-def _table_section(title, headers, rows):
-    if not rows:
-        return (
-            f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
-            "<p class=\"muted\">No data recorded.</p></section>"
-        )
-    head = "".join(f"<th>{html.escape(str(header))}</th>" for header in headers)
-    body = "\n".join(rows)
-    return (
-        f"<section class=\"section\"><h2>{html.escape(str(title))}</h2>"
-        f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></section>"
-    )
-
-
-def _status_pill(status):
-    status = str(status or "").upper()
-    return f"<span class=\"pill {_status_class(status)}\">{html.escape(status)}</span>"
-
-
-def _status_class(status):
-    status = str(status or "").upper()
-    if status == "PASS":
-        return "status-pass"
-    if status == "SKIPPED":
-        return "status-skipped"
-    return "status-fail"
-
-
-def _artifact_link(value, run_dir):
-    value = str(value or "")
-    if not value:
-        return ""
-    label = value
-    href = _relative_artifact_href(value, run_dir)
-    label = href
-    return f"<a href=\"{html.escape(href, quote=True)}\"><code>{html.escape(label)}</code></a>"
-
-
-def _relative_artifact_href(value, run_dir):
-    href = str(value or "")
-    try:
-        path = Path(href)
-        if path.is_absolute() and run_dir:
-            return os.path.relpath(path, run_dir)
-    except Exception:
-        pass
-    return href
-
-
-def _task_event_summary_text(summary):
-    if not summary:
-        return "n/a"
-    return " / ".join(
-        f"{key} {summary.get(key, 0)}"
-        for key in ("PASS", "FAIL", "SKIPPED")
-        if key in summary
-    )
-
-
-def _format_duration(value):
-    if isinstance(value, (int, float)):
-        return f"{value:.2f}s"
-    return ""
-
-
-def _format_percent(value):
-    if isinstance(value, (int, float)):
-        return f"{value * 100:.0f}%"
-    return "n/a"
-
-
-def _format_number(value, unit=""):
-    if isinstance(value, (int, float)):
-        suffix = f" {unit}" if unit else ""
-        return f"{value:.3f}{suffix}"
-    return "n/a"
-
-
-def _format_float(value):
-    if isinstance(value, (int, float)):
-        return f"{value:.3f}"
-    return str(value)
-
-
 def _artifact_manifest(run_dir):
     rosbag_entries = list((run_dir / "rosbag").glob("*/metadata.yaml"))
     rosbag = str(rosbag_entries[0].parent) if rosbag_entries else ""
@@ -1646,7 +1150,7 @@ def _load_json_file(path):
         return json.load(handle)
 
 
-def _write_events(run_dir, manifest, metrics):
+def write_events(run_dir, manifest, metrics):
     path = run_dir / "events.ndjson"
     run_id = Path(manifest.get("run_dir") or run_dir).name
     metrics.setdefault("artifacts", {})["events"] = str(path)

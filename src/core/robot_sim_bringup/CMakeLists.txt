@@ -44,6 +44,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_validation_pipeline test/test_validation_pipeline.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
   )
+  ament_add_pytest_test(test_sim_smoke_cli_contract test/test_sim_smoke_cli_contract.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_scenarios:${CMAKE_CURRENT_SOURCE_DIR}/../robot_sim_config
+  )
 endif()
 
 ament_package()

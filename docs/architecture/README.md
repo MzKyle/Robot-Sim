@@ -12,6 +12,7 @@
 ```mermaid
 flowchart LR
     CLI[run_case / sim.launch.py]
+    Config[robot_sim_config]
     Common[registry/schema]
     Robot[robot_domain]
     Legacy[legacy_integrations]
@@ -24,6 +25,8 @@ flowchart LR
     Sensors[robot_sim_sensor_*]
 
     CLI --> Common
+    Common --> Config
+    Scenarios --> Config
     CLI --> Robot
     Legacy --> Robot
     Robot --> Desc

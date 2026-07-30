@@ -166,7 +166,7 @@ export GZ_VERSION=harmonic
 
 colcon build --symlink-install --allow-overriding gz_ros2_control --packages-select \
   gz_ros2_control \
-  robot_sim_description robot_sim_control robot_sim_scenarios robot_sim_moveit_config \
+  robot_sim_description robot_sim_control robot_sim_config robot_sim_scenarios robot_sim_moveit_config \
   robot_sim_sensor_camera robot_sim_sensor_depth robot_sim_sensor_lidar robot_sim_sensor_imu \
   robot_sim_bringup robot_task_interfaces simulation_interfaces
 

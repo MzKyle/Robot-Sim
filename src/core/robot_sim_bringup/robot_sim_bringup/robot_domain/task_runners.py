@@ -4,11 +4,23 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
+from robot_sim_bringup.robot_domain.models import ValidationCase
+
+
+def _case_mapping(
+    case: ValidationCase | Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return case.to_legacy_dict() if isinstance(case, ValidationCase) else case
+
 
 class TaskRunner:
     task_type = ""
 
-    def business_actions(self, case: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def business_actions(
+        self,
+        case: ValidationCase | Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        case = _case_mapping(case)
         regions = case.get("task_regions", [])
         return [
             {
@@ -49,6 +61,7 @@ class ObstacleClearanceRunner(TaskRunner):
     task_type = "obstacle_clearance"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         return [
             {"name": "apply_collision_objects", "type": "planning_scene"},
             *super().business_actions(case),
@@ -60,6 +73,7 @@ class FixtureToPalletRunner(TaskRunner):
     task_type = "fixture_to_pallet"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         task = case.get("task", {})
         obj = task.get("object", {})
         return [
@@ -75,6 +89,7 @@ class PickPlaceRunner(TaskRunner):
     task_type = "pick_place"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         task = case.get("task", {})
         waypoints = list(task.get("waypoints") or case.get("task_regions", []))
         if not waypoints:
@@ -107,6 +122,7 @@ class SensorCalibrationRunner(TaskRunner):
     task_type = "sensor_calibration"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         return [
             {"name": f"capture_view_{index + 1}", "region": region, "type": "sensor_sample"}
             for index, region in enumerate(case.get("task", {}).get("calibration_regions", []))
@@ -119,6 +135,7 @@ class ConveyorSortingRunner(TaskRunner):
     task_type = "conveyor_sorting"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         task = case.get("task", {})
         return [
             {"name": "start_conveyor", "topic": task.get("conveyor", {}).get("command_topic", ""), "type": "ros_topic"},
@@ -133,6 +150,7 @@ class ModuleValidationRunner(TaskRunner):
     task_type = "module_validation"
 
     def business_actions(self, case):
+        case = _case_mapping(case)
         actions = []
         module = case.get("module", {})
         for action in module.get("actions", []) or []:
